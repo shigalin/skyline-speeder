@@ -363,15 +363,12 @@ static __always_inline void skyline_reset_generation(struct skyline_flow_state *
 
 static __always_inline void skyline_transition(struct sock *sk,
                                            struct skyline_flow_state *flow,
-                                           __u32 next_mode)
+                                           __u32 next_mode, struct skyline_metrics *metric)
 {
-    struct skyline_metrics *metric;
-
     if (flow->mode == next_mode)
         return;
     skyline_emit(sk, SKYLINE_EVENT_STATE, next_mode, flow->mode, next_mode);
     flow->mode = next_mode;
-    metric = skyline_metrics_get();
     if (metric)
         metric->state_transitions++;
 }
@@ -527,10 +524,10 @@ static __always_inline bool skyline_update_model(struct sock *sk,
                                              struct tcp_sock *tp,
                                              struct skyline_flow_state *flow,
                                              const struct skyline_config *config,
-                                             const struct rate_sample *sample)
+                                             const struct rate_sample *sample,
+                                             struct skyline_metrics *metric)
 {
     __u64 now_us = bpf_ktime_get_ns() / 1000ULL;
-    __u64 rate_bps = skyline_rate_sample_bps(tp, sample);
     bool new_round = skyline_new_round(tp, flow, sample);
     /* Whether the round that just ended took a sample into the filter --
      * see the STARTUP plateau check below. */
@@ -586,9 +583,11 @@ static __always_inline bool skyline_update_model(struct sock *sk,
      * Once there is an estimate, retransmission samples count as before: in
      * a stretch of sustained loss they are what keeps it current.
      */
-    if (rate_bps && !sample->is_app_limited &&
+    if (!sample->is_app_limited &&
         skyline_sample_measures_path(tp, sample) &&
         (flow->bw_bps || !sample->is_retrans)) {
+        __u64 rate_bps = skyline_rate_sample_bps(tp, sample);
+
         if (rate_bps > flow->round_rate_bps)
             flow->round_rate_bps = rate_bps;
         if (rate_bps > flow->bw_bps)
@@ -619,7 +618,6 @@ static __always_inline bool skyline_update_model(struct sock *sk,
     }
 
     if (new_round && (config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND)) {
-        struct skyline_metrics *metric = skyline_metrics_get();
         __u64 queue_delay = skyline_queue_delay_us(tp, flow);
         __u64 max_queue_delay = skyline_max_queue_delay_us(flow, config);
         bool fresh_ce = tp->delivered_ce != flow->last_delivered_ce;
@@ -667,7 +665,7 @@ static __always_inline bool skyline_update_model(struct sock *sk,
             }
             if (flow->plateau_rounds >= config->startup_plateau_rtts ||
                 flow->queue_clamped)
-                skyline_transition(sk, flow, SKYLINE_MODE_CRUISE);
+                skyline_transition(sk, flow, SKYLINE_MODE_CRUISE, metric);
         }
         flow->prior_round_bw_bps = flow->bw_bps;
         flow->last_delivered_ce = tp->delivered_ce;
@@ -705,12 +703,11 @@ static __always_inline bool skyline_cwnd_limited(struct tcp_sock *tp)
 static __always_inline __u32 skyline_bdp_packets(struct tcp_sock *tp,
                                              struct skyline_flow_state *flow,
                                              const struct skyline_config *config,
-                                             __u32 gain_permille)
+                                             __u32 gain_permille, __u32 inflation)
 {
     __u64 bytes;
     __u64 packets;
     __u64 base_rtt;
-    __u32 inflation;
 
     if (!flow->bw_bps || !flow->min_rtt_us)
         return tp->snd_cwnd;
@@ -721,7 +718,6 @@ static __always_inline __u32 skyline_bdp_packets(struct tcp_sock *tp,
     /* M3's role: see skyline_loss_inflation_permille()'s doc comment --
      * identity (1000/1000) outside the feature/regime this compensates for.
      */
-    inflation = skyline_loss_inflation_permille(flow, config);
     bytes = bytes * inflation / 1000U;
     packets = bytes / max_t(__u32, tp->mss_cache, 1U);
     return max_t(__u32, packets, skyline_min_cwnd(config));
@@ -791,12 +787,12 @@ static __always_inline __u64 skyline_pacing_floor_bps(struct tcp_sock *tp,
 static __always_inline void skyline_apply_pacing(struct sock *sk,
                                              struct tcp_sock *tp,
                                              struct skyline_flow_state *flow,
-                                             const struct skyline_config *config)
+                                             const struct skyline_config *config,
+                                             struct skyline_metrics *metric, __u32 inflation)
 {
     __u32 gain = config->cruise_pacing_permille;
     __u64 rate;
     __u64 floor_bps;
-    struct skyline_metrics *metric;
 
     if (!(config->feature_mask & SKYLINE_FEATURE_PACING)) {
         if (config->feature_mask & SKYLINE_FEATURE_AUTO_PACING) {
@@ -827,7 +823,7 @@ static __always_inline void skyline_apply_pacing(struct sock *sk,
      * skyline_loss_inflation_permille()'s doc comment. Identity (1000/1000)
      * outside M3/unset.
      */
-    gain = gain * skyline_loss_inflation_permille(flow, config) / 1000U;
+    gain = gain * inflation / 1000U;
     /* Guardrail wins: a tripped queue-delay/ECN clamp overrides both the
      * mode gain above and the loss-inflation compensation just applied --
      * see flow->queue_clamped's doc comment in skyline_abi.h. 0 (unset) keeps
@@ -847,7 +843,6 @@ static __always_inline void skyline_apply_pacing(struct sock *sk,
     if (rate > sk->sk_max_pacing_rate)
         rate = sk->sk_max_pacing_rate;
     sk->sk_pacing_rate = rate;
-    metric = skyline_metrics_get();
     if (metric)
         metric->pacing_updates++;
 }
@@ -864,7 +859,7 @@ static __always_inline void skyline_apply_pacing(struct sock *sk,
 static __always_inline void skyline_set_cwnd_target(struct tcp_sock *tp,
                                                 struct skyline_flow_state *flow,
                                                 const struct skyline_config *config,
-                                                __u32 acked, bool after_rto)
+                                                __u32 acked, bool after_rto, __u32 inflation)
 {
     __u32 gain;
     __u32 target;
@@ -927,7 +922,7 @@ static __always_inline void skyline_set_cwnd_target(struct tcp_sock *tp,
      */
     if (flow->queue_clamped)
         gain = config->guardrail_gain_permille ? config->guardrail_gain_permille : 1000U;
-    target = skyline_bdp_packets(tp, flow, config, gain);
+    target = skyline_bdp_packets(tp, flow, config, gain, inflation);
     tp->snd_cwnd = target;
     if (config->max_cwnd_packets && tp->snd_cwnd > config->max_cwnd_packets)
         tp->snd_cwnd = config->max_cwnd_packets;
@@ -1150,6 +1145,7 @@ void BPF_PROG(skyline_cong_control, struct sock *sk, __u32 ack, int flag,
     struct skyline_flow_state *flow = skyline_flow_get(sk);
     const struct skyline_config *config;
     struct skyline_metrics *metric;
+    __u32 inflation = 1000U;
 
     if (!flow || !sample)
         return;
@@ -1200,8 +1196,8 @@ void BPF_PROG(skyline_cong_control, struct sock *sk, __u32 ack, int flag,
     }
     config = &flow->config;
 
-    skyline_update_model(sk, tp, flow, config, sample);
     metric = skyline_metrics_get();
+    skyline_update_model(sk, tp, flow, config, sample, metric);
 
     /* Basic loss bookkeeping -- deliberately no classification (see this
      * file's top-of-file comment: the target regime's correct answer is
@@ -1219,7 +1215,10 @@ void BPF_PROG(skyline_cong_control, struct sock *sk, __u32 ack, int flag,
         skyline_emit(sk, SKYLINE_EVENT_LOSS, flow->mode, sample->losses, 0);
     }
 
-    skyline_apply_pacing(sk, tp, flow, config);
+    /* Share the updated loss estimate between pacing and cwnd on this ACK. */
+    if (flow->bw_bps && (config->feature_mask & (SKYLINE_FEATURE_ADAPTIVE_CWND | SKYLINE_FEATURE_PACING)))
+        inflation = skyline_loss_inflation_permille(flow, config);
+    skyline_apply_pacing(sk, tp, flow, config, metric, inflation);
 
     /* M2 owns cwnd directly in every CA state, bypassing PRR entirely --
      * see this file's top-of-file comment for why an
@@ -1230,7 +1229,7 @@ void BPF_PROG(skyline_cong_control, struct sock *sk, __u32 ack, int flag,
      */
     if (config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) {
         skyline_set_cwnd_target(tp, flow, config, sample->acked_sacked,
-                                icsk->icsk_ca_state == TCP_CA_Loss);
+                                icsk->icsk_ca_state == TCP_CA_Loss, inflation);
     } else if (icsk->icsk_ca_state == TCP_CA_CWR || icsk->icsk_ca_state == TCP_CA_Recovery) {
         /* The kernel's own split (tcp_cong_control()): PRR while a
          * reduction is under way -- CWR and Recovery -- and growth
