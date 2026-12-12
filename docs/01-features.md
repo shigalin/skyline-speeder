@@ -204,6 +204,8 @@ On while skyline_cc is attached. The kernel lets one TCP socket buffer at most 4
 tcp_wmem_max = 67108864   # bytes; 0: leave net.ipv4.tcp_wmem to you
 ```
 
+On a fresh install, `install.sh` replaces the test bed's `0` with the value above. Upgrades preserve an explicit `0`, including one left by the 0.6.0 installer (see [DEPLOY.md, section 10](../DEPLOY.md)).
+
 `ssctl status` shows it under *DRIFT GUARD* as `tcp_wmem maximum`: the value now, how many times it was raised, and `drain puts back 4 MiB`, the value it replaced.
 
 ### Dynamic RTO floor and ceiling

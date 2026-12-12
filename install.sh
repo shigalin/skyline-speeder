@@ -3810,8 +3810,6 @@ install_prebuilt_files() {
         install -m 0755 "$openrc/skyline-speederd" /etc/init.d/skyline-speederd
         install -m 0755 "$openrc/skyline-speeder-enable" /etc/init.d/skyline-speeder-enable
     fi
-    [ -e /etc/skyline-speeder/speeder.toml ] \
-        || install -m 0644 "$root/config/speeder.toml" /etc/skyline-speeder/speeder.toml
     mkdir -p /sys/fs/cgroup/skyline-speeder
     [ "$INIT" != systemd ] || systemctl daemon-reload
     ok "prebuilt artifacts installed (no toolchain was used)"
@@ -3846,7 +3844,23 @@ step "Running the kernel verifier"
 STAGED_DAEMON=/usr/local/sbin/.skyline-speederd.new
 install -d /usr/local/sbin
 install -m 0755 "$NEW_DAEMON" "$STAGED_DAEMON"
-if [ -e "$CFG" ]; then VERIFY_FROM=$CFG; else VERIFY_FROM=$TEMPLATE; fi
+VERIFY_FROM=$CFG
+if [ "$CFG_FRESH" -eq 1 ] && [ ! -e "$CFG" ]; then
+    # Both paths share the test bed's template. Replace its send-buffer
+    # opt-out and the comment above it before validation. Older artifacts
+    # without the key must stay readable by their own daemon.
+    VERIFY_FROM=$WORK/install.toml
+    awk '
+        /^[[:space:]]*#/ { comments = comments $0 "\n"; next }
+        /^[[:space:]]*\[/ { guard = ($0 ~ /^[[:space:]]*\[guard\]/) }
+        guard && /^[[:space:]]*tcp_wmem_max[[:space:]]*=[[:space:]]*0[[:space:]]*(#.*)?$/ {
+            comments = "# Raise the tcp_wmem maximum to at least 64 MiB while enabled. 0 leaves it alone.\n"
+            $0 = "tcp_wmem_max = 67108864"
+        }
+        { printf "%s%s\n", comments, $0; comments = "" }
+        END { printf "%s", comments }
+    ' "$TEMPLATE" >"$VERIFY_FROM"
+fi
 # bpf_dir is a required key, one `bpf_dir = "..."` line in every shipped
 # configuration; anything else is refused rather than guessed at.
 awk -v dir="$NEW_BPF" '
@@ -3864,6 +3878,12 @@ run "$STAGED_DAEMON" --config "$WORK/verify.toml" --validate-only --verify-bpf \
 ok "all BPF objects passed the kernel verifier"
 
 step "Installing files"
+# Create the verified configuration before either path installs services.
+# install-guest.sh leaves an existing file alone, even on a retry.
+if [ "$VERIFY_FROM" != "$CFG" ] && [ ! -e "$CFG" ]; then
+    install -d /etc/skyline-speeder
+    install -m 0644 "$VERIFY_FROM" "$CFG"
+fi
 if [ "$SOURCE" = prebuilt ]; then
     quietly install_prebuilt_files
 else

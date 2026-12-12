@@ -492,8 +492,9 @@ With `enabled=true`, `floor_us`/`srtt_permille` must be non-zero, and `ceiling_u
 | `events_max_mib` | u32 | Size cap of the event log (MiB), default `8`. Beyond it the log rotates, taking at most about twice as much; `0` turns the event log off. Also `8` when omitted; changing it requires a daemon restart. Details in section 8 |
 | `tc_interface` | Option\<string\> | Name of the network interface the TC program (statistics + DSCP marking + first-flight redundancy) attaches to; when unset, none of the three is loaded. Must be an Ethernet device (`/sys/class/net/<nic>/type` is 1; VLANs, bonds and bridges are too): `skyline_tc` parses every packet as an Ethernet frame header at offset 0, so on layer-3 tunnels such as WireGuard/WARP, tun, gre and ppp, DSCP marking and first-flight redundancy would parse packets at the wrong offset (enabled DSCP marking would also write into the inside of the IP header; the packet and byte counts in `tc_stats` do not parse packets and are unaffected); the daemon therefore refuses to attach, `capabilities.notes` states the reason, and `set-retransmit-dscp` fails as a result -- on a host whose default route goes through a tunnel, put here the physical NIC that carries the tunnel traffic. It also decides which NIC's root qdisc the guard maintains (sections 6.8 and 9): this one, or, when it is a VLAN, bond or bridge, the physical NIC under it; when unset, the guard touches no NIC's root qdisc. From 0.6.0 on the value must be a name the kernel accepts for an interface -- 1 to 15 bytes, not `.` or `..`, without `/`, `:` or whitespace -- or validation fails and the daemon does not start (the name is joined under `/sys/class/net` and passed to `tc`; before, `../..` read files outside it) |
 
-For a production example see `config/speeder-guest.toml` (`bpf_dir` points to the deployed absolute path
-`/opt/skyline-speeder/bpf`; `[rack_tuning]` and `[rack_rto]` are left empty).
+The installation template is `config/speeder-guest.toml` (`bpf_dir` points to the deployed absolute path
+`/opt/skyline-speeder/bpf`, and `[rack_tuning]` and `[rack_rto]` are left empty). When creating a configuration,
+`install.sh` replaces the test bed's `[guard] tcp_wmem_max = 0` with `67108864` for both prebuilt and source installs.
 
 ### 6.8 `[guard]`
 

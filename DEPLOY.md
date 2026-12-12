@@ -314,8 +314,8 @@ reach the default install only with the next release.
 | Downloading the release artifact | Prebuilt path: fetches the artifact, checks the sha256 and the `MANIFEST` |
 | Preparing the Rust toolchain / Building the BPF objects / Building the Rust control plane | Source-build path: rustup (version pinned by `rust-toolchain.toml`: 1.82 from 0.6.0 on, 1.75 before; a distribution's `cargo` first on `PATH` ignores that file, so one older than `rust-version` in `Cargo.toml` is refused here with what to do), `make bpf`, `cargo build --release` |
 | Running the kernel verifier | Before any file is replaced, runs `--validate-only --verify-bpf` (section 4) with the **new** daemon and the new objects: with the installed configuration, or the template on a first install, and `bpf_dir` pointing at the new objects; the daemon is first placed at `/usr/local/sbin/.skyline-speederd.new` (`/tmp` may be noexec). A failure aborts the install, leaving the installed files and the running daemon untouched |
-| Installing files | The prebuilt path copies the files from the artifact directly (the daemon is the very file the verifier ran, renamed into place); the source-build path runs `infra/install-guest.sh`. The file list is in section 2.5 |
-| Configuring speeder.toml | Creates the configuration from the template only when it does not exist; rewrites the egress NIC and `fallback_cc` while they still hold what the installer put there (see below). These changes do not affect the conclusion of the verifier step above: only the form of the `tc_interface` name is validated, and the one written is a real interface's, and `fallback_cc` is only ever changed to an algorithm this host's kernel has |
+| Installing files | Creates a missing configuration from the verified template, with `[guard] tcp_wmem_max = 67108864` (64 MiB) in place of the test bed's `0`. The prebuilt path copies the files from the artifact directly (the daemon is the very file the verifier ran, renamed into place). The source-build path runs `infra/install-guest.sh`. The file list is in section 2.5 |
+| Configuring speeder.toml | Rewrites the egress NIC and `fallback_cc` while they still hold what the installer put there (see below). These changes do not affect the conclusion of the verifier step above: only the form of the `tc_interface` name is validated, and the one written is a real interface's, and `fallback_cc` is only ever changed to an algorithm this host's kernel has |
 | Starting skyline-speederd | On an upgrade it is `Draining live flows (up to 60 s), restarting skyline-speederd` (section 10) |
 | Attaching skyline_cc | `systemctl enable --now skyline-speeder-enable.service` (skipped with `--no-enable`) |
 | Verifying | Confirms with the new daemon that `enabled` is `true` (and, for versions with the guard, `armed`), and that the default congestion control really is `skyline_cc`; if not, restarts the enable unit once and checks again, and if it still does not hold, fails and points to `ssctl enable` and the enable unit's log |
@@ -503,6 +503,10 @@ from the table in section 2.5, creates `/etc/skyline-speeder/speeder.toml` from 
 only when it does not exist, and enables `skyline-speederd.service` at boot; it **deliberately does not
 enable** `skyline-speeder-enable.service` — attaching changes the congestion control of every new connection
 on the host, which is an operator decision, made explicitly by step ③ of section 5.1.
+
+Running `infra/install-guest.sh` directly keeps the test bed's `[guard] tcp_wmem_max = 0`. For a new
+production installation, set it to `67108864` before section 4 to match `install.sh`, unless another
+service manages `net.ipv4.tcp_wmem`.
 
 ```bash
 # 3.4 Egress NIC: the template value data0 is the test bed's interface name and will almost never match a real host.
@@ -771,7 +775,7 @@ takes effect, see `docs/02-interface-reference.md` section 6.
   section of `ssctl status` points this out; in 0.5.0 and earlier, `config` shows them as on, following the
   file. `dscp_value` is a placeholder: before enabling it, the network side must supply the actual code point
   (`docs/usage.md` section 6);
-- `[guard]` defaults to `interval_s = 5`, `qdisc = true` (section 9);
+- `[guard]` defaults to `interval_s = 5`, `qdisc = true` and `tcp_wmem_max = 67108864` with `install.sh` (section 9);
 - `fallback_cc`: the algorithm new connections use when `skyline_cc` is not there. It is written before every
   enable attaches, by `ssctl drain`, and by the enable unit's ExecStop; not when the daemon itself stops. It can
   name an algorithm the kernel has registered (`/proc/sys/net/ipv4/tcp_available_congestion_control`), or one
@@ -932,6 +936,9 @@ After the upgrade:
   know (in the wrong section, misspelled), the installer stops at the verifier step with an error listing those
   keys, leaving the installed files and the old daemon untouched (section 10.3): fix the file as the error says
   and rerun;
+- Some fresh installs with the 0.6.0 installer inherited `[guard] tcp_wmem_max = 0` from the test bed.
+  Upgrades preserve an explicit `0`. To let the guard raise the ceiling, change that value to `67108864`
+  and follow section 8.3. A missing key already defaults to 64 MiB;
 - Live changes made with `ssctl` exist only in the old daemon's memory and do not survive the restart; the
   installer has written the old `ssctl status --json` into the install log, so push them again from it if
   needed;
