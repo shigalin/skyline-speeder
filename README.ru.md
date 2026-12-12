@@ -45,16 +45,16 @@ Skyline Speeder — односторонний ускоритель TCP. Он р
 ## Быстрый старт
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash
 ```
 
 В Alpine — от имени root:
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sh
+wget -qO- https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sh
 ```
 
-Скрипт ставит последний опубликованный релиз, не устанавливая на хост компилятор, прогоняет каждый BPF-объект через верификатор ядра, назначает `skyline_cc` алгоритмом управления перегрузкой для всех новых TCP-соединений и сохраняет эту настройку после перезагрузки. Никаких прокси он не ставит и портов не открывает. Затем проверьте:
+Скрипт загружает [последний подписанный релиз](https://github.com/shigalin/skyline-speeder/releases/latest) из `shigalin/skyline-speeder`. На совместимых хостах x86_64 он устанавливает готовые бинарные файлы, а на других поддерживаемых хостах собирает их из исходного кода. Затем скрипт прогоняет каждый BPF-объект через верификатор ядра, назначает `skyline_cc` алгоритмом управления перегрузкой для всех новых TCP-соединений и сохраняет эту настройку после перезагрузки. Никаких прокси он не ставит и портов не открывает. Затем проверьте:
 
 ```bash
 ssctl status    # перешёл ли хост под управление skyline_cc? ACCELERATING — значит, да
@@ -64,7 +64,7 @@ ssctl flows     # какие соединения ускоряются и что
 Удаление (после него хост переходит на bbr + fq):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --uninstall
 ```
 
 ## Продвинутое использование
@@ -72,12 +72,12 @@ curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder
 **Установка из клонированного репозитория** — если хотите прочитать скрипты перед запуском:
 
 ```bash
-git clone https://github.com/CYBERVERSE-Research/skyline-speeder.git
+git clone https://github.com/shigalin/skyline-speeder.git
 cd skyline-speeder
 sudo ./install.sh --check      # только предварительная проверка, ничего не меняет
 sudo ./install.sh              # опубликованный релиз (сборка только там, где он не запускается)
 sudo ./install.sh --source     # собрать из исходников этого клона
-sudo ./install.sh --release v0.6.0   # только этот опубликованный релиз; если не выйдет — остановиться
+sudo ./install.sh --release v0.6.1   # только этот опубликованный релиз; если не выйдет — остановиться
 sudo ./install.sh --uninstall --restore-pre-install   # удалить и вернуть алгоритм управления перегрузкой и qdisc, стоявшие до установки
 ```
 

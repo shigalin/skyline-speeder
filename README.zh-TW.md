@@ -45,16 +45,16 @@ Skyline Speeder 是一套單邊 TCP 加速軟體，以 eBPF 程式的形式在�
 ## 快速開始
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash
 ```
 
 Alpine 請以 root 執行：
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sh
+wget -qO- https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sh
 ```
 
-腳本會安裝最新的正式版（不會在主機上安裝編譯器），先用核心驗證器檢查每個 BPF 物件，再把 `skyline_cc` 設為所有新建 TCP 連線的壅塞控制，重新開機後依然有效。它不裝代理程式，也不開任何連接埠。裝好後確認一下：
+腳本會從 `shigalin/skyline-speeder` 取得[最新簽署的正式版](https://github.com/shigalin/skyline-speeder/releases/latest)。相容的 x86_64 主機直接安裝預先編譯的套件，其他支援的主機則從原始碼建置。安裝腳本先用核心驗證器檢查每個 BPF 物件，再把 `skyline_cc` 設為所有新建 TCP 連線的壅塞控制，重新開機後依然有效。它不裝代理程式，也不開任何連接埠。裝好後確認一下：
 
 ```bash
 ssctl status    # 本機是否已接管？顯示 ACCELERATING 就對了
@@ -64,7 +64,7 @@ ssctl flows     # 哪些連線在加速，演算法怎麼調整
 解除安裝（之後主機改用 bbr + fq）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --uninstall
 ```
 
 ## 進階使用
@@ -72,12 +72,12 @@ curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder
 **想先看過腳本再執行**，可以 clone 儲存庫後安裝：
 
 ```bash
-git clone https://github.com/CYBERVERSE-Research/skyline-speeder.git
+git clone https://github.com/shigalin/skyline-speeder.git
 cd skyline-speeder
 sudo ./install.sh --check      # 只做預檢，不更動系統
 sudo ./install.sh              # 安裝正式版（本機無法執行時才從原始碼建置）
 sudo ./install.sh --source     # 用目前的原始碼建置
-sudo ./install.sh --release v0.6.0   # 安裝指定的正式版，裝不了就中止
+sudo ./install.sh --release v0.6.1   # 安裝指定的正式版，裝不了就中止
 sudo ./install.sh --uninstall --restore-pre-install   # 解除安裝，並還原安裝前的壅塞控制與 qdisc
 ```
 

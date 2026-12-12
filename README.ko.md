@@ -45,16 +45,16 @@ Skyline Speeder는 한쪽에만 설치하는 TCP 가속 소프트웨어입니다
 ## 빠른 시작
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash
 ```
 
 Alpine에서는 root로 실행합니다.
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sh
+wget -qO- https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sh
 ```
 
-이 명령은 공개된 최신 릴리스를 설치하며, 호스트에 컴파일러를 설치하지 않습니다. 모든 BPF 오브젝트를 커널 검증기(verifier)로 검사한 뒤, 새로 맺어지는 모든 TCP 연결이 `skyline_cc`를 혼잡 제어로 쓰도록 설정하고 재부팅 후에도 이 설정을 유지합니다. 프록시를 설치하거나 포트를 열지는 않습니다. 설치가 끝나면 다음과 같이 확인합니다.
+설치 스크립트는 `shigalin/skyline-speeder`에서 [서명된 최신 릴리스](https://github.com/shigalin/skyline-speeder/releases/latest)를 가져옵니다. 호환되는 x86_64 호스트에는 미리 빌드된 바이너리를 설치하고, 그 외 지원되는 호스트에서는 소스에서 빌드합니다. 모든 BPF 오브젝트를 커널 검증기(verifier)로 검사한 뒤, 새로 맺어지는 모든 TCP 연결이 `skyline_cc`를 혼잡 제어로 쓰도록 설정하고 재부팅 후에도 이 설정을 유지합니다. 프록시를 설치하거나 포트를 열지는 않습니다. 설치가 끝나면 다음과 같이 확인합니다.
 
 ```bash
 ssctl status    # 이 호스트에 적용됐는지 확인. ACCELERATING이면 적용됨
@@ -64,7 +64,7 @@ ssctl flows     # 가속 중인 연결과 알고리즘의 판단 내용
 제거하려면 다음 명령을 실행합니다. 제거 후 호스트는 bbr + fq로 동작합니다.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --uninstall
 ```
 
 ## 고급 사용법
@@ -72,12 +72,12 @@ curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder
 **저장소를 클론해서 설치**하면 실행 전에 스크립트를 직접 검토할 수 있습니다.
 
 ```bash
-git clone https://github.com/CYBERVERSE-Research/skyline-speeder.git
+git clone https://github.com/shigalin/skyline-speeder.git
 cd skyline-speeder
 sudo ./install.sh --check      # 사전 점검만 수행, 시스템은 변경하지 않음
 sudo ./install.sh              # 공개 릴리스 설치 (릴리스를 실행할 수 없는 환경에서만 빌드)
 sudo ./install.sh --source     # 현재 소스 트리를 빌드해서 설치
-sudo ./install.sh --release v0.6.0   # 지정한 공개 릴리스 설치, 불가능하면 중단
+sudo ./install.sh --release v0.6.1   # 지정한 공개 릴리스 설치, 불가능하면 중단
 sudo ./install.sh --uninstall --restore-pre-install   # 제거 후 설치 전의 혼잡 제어와 qdisc로 되돌림
 ```
 

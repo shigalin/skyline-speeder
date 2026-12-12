@@ -45,16 +45,16 @@ Il remplace le contrôle de congestion du serveur par `skyline_cc`, qui repose s
 ## Démarrage rapide
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash
 ```
 
 Sur Alpine, en root :
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sh
+wget -qO- https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sh
 ```
 
-Le script installe la dernière version publiée sans déposer de compilateur sur l'hôte, soumet chaque objet BPF au vérificateur du noyau, puis fait de `skyline_cc` le contrôle de congestion de toute nouvelle connexion TCP, de façon persistante après redémarrage. Il n'installe aucun proxy et n'ouvre aucun port. Vérifiez ensuite :
+Le script récupère la [dernière version signée](https://github.com/shigalin/skyline-speeder/releases/latest) de `shigalin/skyline-speeder`. Il installe les binaires précompilés sur les hôtes x86_64 compatibles et compile le code source sur les autres hôtes pris en charge. Il soumet chaque objet BPF au vérificateur du noyau, puis fait de `skyline_cc` le contrôle de congestion de toute nouvelle connexion TCP, de façon persistante après redémarrage. Il n'installe aucun proxy et n'ouvre aucun port. Vérifiez ensuite :
 
 ```bash
 ssctl status    # l'hôte est-il passé sous skyline_cc ? ACCELERATING signifie oui
@@ -64,7 +64,7 @@ ssctl flows     # connexions accélérées et décisions de l'algorithme
 Pour désinstaller (l'hôte repasse alors sur bbr + fq) :
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --uninstall
 ```
 
 ## Utilisation avancée
@@ -72,12 +72,12 @@ curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder
 **Installer depuis un clone du dépôt**, pour relire les scripts avant de les exécuter :
 
 ```bash
-git clone https://github.com/CYBERVERSE-Research/skyline-speeder.git
+git clone https://github.com/shigalin/skyline-speeder.git
 cd skyline-speeder
 sudo ./install.sh --check      # vérifications préalables uniquement, aucune modification
 sudo ./install.sh              # la version publiée (compilée sur place seulement si elle ne peut pas tourner)
 sudo ./install.sh --source     # compiler cette arborescence depuis les sources
-sudo ./install.sh --release v0.6.0   # exactement cette version publiée, sinon abandon
+sudo ./install.sh --release v0.6.1   # exactement cette version publiée, sinon abandon
 sudo ./install.sh --uninstall --restore-pre-install   # désinstaller et restaurer le contrôle de congestion et la qdisc d'avant l'installation
 ```
 

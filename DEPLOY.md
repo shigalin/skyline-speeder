@@ -51,9 +51,9 @@ sv armed      # whether the guard is armed
 ./install.sh --source         # build from this source tree on this host
 
 # Without a source tree: Debian/Ubuntu, Fedora and the RHEL family (without curl, first apt-get/dnf install -y curl)
-curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | bash
+curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | bash
 # Alpine: only busybox's wget, no curl and no bash; the bootstrap script adds them
-wget -qO- https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sh
+wget -qO- https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sh
 ```
 
 `scripts/bootstrap.sh` first checks the kernel version (6.12 or newer), so a host that cannot run Skyline Speeder is
@@ -254,7 +254,7 @@ stderr as well.
 | `SKYLINE_ALLOW_UNSIGNED=yes` | Only with `SKYLINE_ARTIFACT_URL`: installs an artifact that has no `.sig` (one you built yourself, for a test bed), with a warning. A `.sig` that is there and does not verify still stops the install, and a release looked up on GitHub is never installed unsigned (section 2.3) |
 | `SKYLINE_VERBOSE=1` | Same as `--verbose` |
 | `SKYLINE_FEEDBACK` | After a failure: unset or `ask` asks on the terminal whether to send an error report, `yes` sends one without asking, `no` never asks (section 13.6). `ssctl` reads it too |
-| `SKYLINE_REPO` | The repository releases are looked up in, default `CYBERVERSE-Research/skyline-speeder` |
+| `SKYLINE_REPO` | The repository releases are looked up in, default `shigalin/skyline-speeder` |
 
 The arguments of `scripts/bootstrap.sh` itself: `--ref <git ref>` (environment variable `SKYLINE_REF`, default
 the latest release, found through `https://github.com/<repo>/releases/latest`; `main` before 0.6.0), `--repo <owner/name>` (`SKYLINE_REPO`, the repository the source is taken from), `--src-dir <path>`

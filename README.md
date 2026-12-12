@@ -45,16 +45,16 @@ It replaces the server's congestion control with `skyline_cc`, built on one assu
 ## Quick start
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash
 ```
 
 On Alpine, as root:
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sh
+wget -qO- https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sh
 ```
 
-This installs the latest published release, with no compiler put on the host, runs every BPF object through the kernel verifier, makes `skyline_cc` the congestion control of every new TCP connection and keeps it so across reboots. It installs no proxy and opens no port. Then check:
+The installer fetches the [latest signed release](https://github.com/shigalin/skyline-speeder/releases/latest) from `shigalin/skyline-speeder`. It uses prebuilt binaries on compatible x86_64 hosts and builds from source on other supported hosts. It runs every BPF object through the kernel verifier, makes `skyline_cc` the congestion control of every new TCP connection and keeps it so across reboots. It installs no proxy and opens no port. Then check:
 
 ```bash
 ssctl status    # has this host been taken over? ACCELERATING means yes
@@ -64,7 +64,7 @@ ssctl flows     # which connections are accelerated, and what the algorithm deci
 To remove it, which puts the host on bbr + fq:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --uninstall
 ```
 
 ## Advanced usage
@@ -72,12 +72,12 @@ curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder
 **Install from a clone**, to read the scripts before running them:
 
 ```bash
-git clone https://github.com/CYBERVERSE-Research/skyline-speeder.git
+git clone https://github.com/shigalin/skyline-speeder.git
 cd skyline-speeder
 sudo ./install.sh --check      # preflight only, changes nothing
 sudo ./install.sh              # the published release (builds only where it cannot run)
 sudo ./install.sh --source     # build this tree from source
-sudo ./install.sh --release v0.6.0   # that published release, or stop
+sudo ./install.sh --release v0.6.1   # that published release, or stop
 sudo ./install.sh --uninstall --restore-pre-install   # remove, and put back the congestion control and qdisc from before
 ```
 

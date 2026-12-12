@@ -45,16 +45,16 @@ Skyline Speeder は、片側に導入するだけで使える TCP 高速化ソ�
 ## クイックスタート
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash
 ```
 
 Alpine の場合は root で実行します：
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sh
+wget -qO- https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sh
 ```
 
-これで最新の公開リリースがインストールされます。ホストにコンパイラは入れません。すべての BPF オブジェクトをカーネルのベリファイアにかけたうえで、以降の新しい TCP 接続はすべて `skyline_cc` を輻輳制御に使うよう設定し、再起動後もその設定を維持します。プロキシは導入せず、ポートも一切開きません。インストール後は次のコマンドで確認できます：
+スクリプトは `shigalin/skyline-speeder` から[最新の署名付きリリース](https://github.com/shigalin/skyline-speeder/releases/latest)を取得します。互換性のある x86_64 ホストではビルド済みのバイナリをインストールし、それ以外のサポート対象ホストではソースからビルドします。すべての BPF オブジェクトをカーネルのベリファイアにかけたうえで、以降の新しい TCP 接続はすべて `skyline_cc` を輻輳制御に使うよう設定し、再起動後もその設定を維持します。プロキシは導入せず、ポートも一切開きません。インストール後は次のコマンドで確認できます：
 
 ```bash
 ssctl status    # skyline_cc に切り替わっているか（ACCELERATING なら切り替え済み）
@@ -64,7 +64,7 @@ ssctl flows     # どの接続が高速化対象か、アルゴリズムがど�
 アンインストールすると、ホストは bbr + fq の構成になります：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --uninstall
 ```
 
 ## 高度な使い方
@@ -72,12 +72,12 @@ curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder
 **リポジトリをクローンしてインストール**すると、実行前にスクリプトの中身を確認できます：
 
 ```bash
-git clone https://github.com/CYBERVERSE-Research/skyline-speeder.git
+git clone https://github.com/shigalin/skyline-speeder.git
 cd skyline-speeder
 sudo ./install.sh --check      # 事前チェックのみ（何も変更しない）
 sudo ./install.sh              # 公開リリースを導入（実行できない環境でのみビルド）
 sudo ./install.sh --source     # このツリーをソースからビルド
-sudo ./install.sh --release v0.6.0   # 指定した公開リリースを導入（できなければ中止）
+sudo ./install.sh --release v0.6.1   # 指定した公開リリースを導入（できなければ中止）
 sudo ./install.sh --uninstall --restore-pre-install   # 削除し、輻輳制御と qdisc を導入前の設定に戻す
 ```
 

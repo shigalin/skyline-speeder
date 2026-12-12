@@ -25,8 +25,8 @@ and runs its `install.sh`.
 > **The one-line install now installs the latest published release by default**: prebuilt BPF objects and daemon, with no compiler, LLVM or Rust put on the host. Every release from v0.4.1 carries a glibc build and a musl build for Alpine. A host that can run neither (not x86_64, or a glibc older than 2.34) is told why and builds from source instead. To build from source anyway, or to install a particular release:
 >
 > ```bash
-> curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --source           # build from source on this host
-> curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --release v0.4.0   # that release, not the latest
+> curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --source           # build from source on this host
+> curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --ref v0.6.1 --release v0.6.1   # pin both the installer and the prebuilt package
 > ```
 >
 > Installers up to and including v0.4.0 built from source by default and needed `--prebuilt` for the release; the one-line install runs the installer of the latest release, so it has the new default already (`--ref main` takes the one on `main`). `--prebuilt` still works and now means "the release or nothing": on a host that cannot run it, it stops instead of building.
@@ -34,7 +34,7 @@ and runs its `install.sh`.
 A minimal Debian image may lack `curl` (`apt-get install -y curl`), and many images lack `sudo` (drop it if you are root). To read the scripts before running them, which is **recommended** since this changes the congestion control of every new connection on the machine:
 
 ```bash
-git clone https://github.com/CYBERVERSE-Research/skyline-speeder.git
+git clone https://github.com/shigalin/skyline-speeder.git
 cd skyline-speeder
 sudo ./install.sh              # the published release (builds only where it cannot run)
 sudo ./install.sh --source     # build this tree from source
@@ -265,7 +265,7 @@ A report holds the error, the step that failed, the Skyline Speeder version, the
 Cost: nothing until something fails, then one question. To never be asked, set `SKYLINE_FEEDBACK=no`; `SKYLINE_FEEDBACK=yes` sends without asking, for automation that wants its failures reported:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sudo SKYLINE_FEEDBACK=no bash
+curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo SKYLINE_FEEDBACK=no bash
 ```
 
 A report you decline is discarded, and `--uninstall` removes `/var/lib/skyline-speeder`. No line of `ssctl status` or `ssctl flows` shows it: the question comes right after the error.
