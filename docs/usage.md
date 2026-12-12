@@ -153,7 +153,7 @@ sudo ssctl reset-module-config
 | `--max-cwnd-packets` | **Hard cap on unacknowledged data**, in packets | Allows more data in flight | Saves memory but limits throughput | `50000` |
 | `--min-cwnd-packets` | **The window's floor**, in packets (takes effect only while `adaptive-cwnd` is on) | A low-traffic connection that loses a packet still has enough packets in its window to trigger fast recovery, instead of sitting and waiting for a timeout; a short response that times out also resends from this window instead of climbing up from 1 packet; the sending rate is still set by pacing, so this does not make it send faster | Back to the historical behaviour (4) | `32` |
 
-**Changes take effect immediately, with no restart**, and each connection switches over smoothly at its next round boundary (about two RTTs), so nothing goes wrong halfway through a transfer.
+**No restart is needed.** Each connection adopts the new settings at its next round boundary, typically within one RTT during a continuous transfer.
 
 ### Four ready-made presets (copy and use)
 

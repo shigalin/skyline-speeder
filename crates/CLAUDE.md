@@ -59,9 +59,9 @@ in `config/CLAUDE.md`.
   configuration N into `config_slots[N & 1]` and **only then** sets `config_seq` to N. A flow copies the slot
   `config_seq` names when it starts (the ACK that completes the handshake reaches `cong_control` before `init`, and
   `init` copies again and starts over). A flow that has no copy yet tries again on every ACK; one that has a copy
-  copies again only when a new round starts and `config_seq` has moved. A round is not one RTT:
-  `skyline_new_round()` ends it when `prior_delivered` reaches the round's `delivered + packets_out`, about two RTTs
-  for a flow that keeps its window full (about one right after a start or a switch). A copy taken while `config_seq`
+  copies again only when a new round starts and `config_seq` has moved. A round ends when a timed ACK's
+  `prior_delivered` reaches the `delivered` count recorded at the start of that round, about one RTT during
+  a continuous transfer. A copy taken while `config_seq`
   moved is discarded, and every ACK reads only the flow's own copy. So no flow reads a mix of old and new values
   within a round, however quickly updates follow each other. **Any change to the config delivery path must keep both
   halves** -- slot first, sequence number second; BPF reads only the copy -- or you get torn reads (a second update

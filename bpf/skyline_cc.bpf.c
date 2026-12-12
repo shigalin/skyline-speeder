@@ -304,7 +304,7 @@ static __always_inline bool skyline_new_round(struct tcp_sock *tp,
 {
     if (!skyline_round_reached(sample, flow->next_round_delivered))
         return false;
-    flow->next_round_delivered = tp->delivered + tp->packets_out;
+    flow->next_round_delivered = tp->delivered;
     return true;
 }
 

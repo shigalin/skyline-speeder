@@ -142,7 +142,7 @@ ssctl disable --module loss-classifier        # one module off, the others as th
 
 ### Coefficients
 
-Seventeen parameters change online with `ssctl set-module-config`, no restart. Each open connection picks the new values up at its next round (about two round trips) and starts its estimate over with them. `ssctl flows` shows them under *PARAMETERS IN FORCE*, one line per group:
+Seventeen parameters change online with `ssctl set-module-config`, no restart. Each open connection picks the new values up at its next round boundary (about one RTT during continuous transfers) and starts its estimate over with them. `ssctl flows` shows them under *PARAMETERS IN FORCE*, one line per group:
 
 | `ssctl flows` line | Flags, with defaults | What they set |
 |---|---|---|

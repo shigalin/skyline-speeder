@@ -99,12 +99,11 @@ it has gone `min_rtt_window_s` without being refreshed, a larger new value may b
 old value after the path changes), `bw_bps` (the peak delivery rate over the most recent `bw_window_rtts` rounds in
 which a sample entered the filter, using only samples not limited by the application; besides the kernel marking
 "application-limited" when the application writes, `skyline_cc` also adds the mark on every ACK, see "Bandwidth
-estimate" in section 6), `next_round_delivered` (a round ends at the ACK that acknowledges a packet sent only after the
-`delivered + packets_out` at the round's start had all been delivered -- first the data in flight at that moment is
-delivered, then a packet sent after that is acknowledged, so for a flow with a full window a round is about two RTTs,
-longer with SACK holes; the first round after the start or after a configuration switch is about one RTT; a BBR round
-is about one RTT), `loss_rate_permille` (the flow's own measured loss rate, an exponential moving average,
-alpha=1/4).
+estimate" in section 6), `next_round_delivered` (the delivery count at the start of this round).
+The first timed ACK whose packet was sent with a delivery count at or above that mark starts the next round.
+With continuous data this takes roughly one RTT. The bandwidth filter, loss estimate, STARTUP plateau check,
+guardrail and configuration updates share this boundary. The bandwidth filter advances only on measured rounds.
+The loss estimate `loss_rate_permille` is an exponential moving average with alpha=1/4.
 
 ## 4. The neutral baseline: the framework layer with all modules off
 
@@ -648,7 +647,7 @@ ACKs, so there was no telling which it was, and the magnitudes of the two can be
 flow at 200 ms RTT and 1 Gbit/s, the BDP is about 17,000 packets of 1448 bytes, which times a `cruise_inflight_gain`
 of 3.0 exceeds the default ceiling of 50,000; with one ACK every two packets that is about 40,000 ACKs per second,
 each counting a ceiling hit, over a hundred thousand within a few seconds, while this flow's guardrail is checked only
-about 2.5 rounds per second (a round is about two RTTs, section 3). While attached, the daemon reads the counters
+about 5 times per second (one round per RTT, section 3). While attached, the daemon reads the counters
 every 5 seconds, and `metrics_recent` in status is the increase over roughly the last minute, used to tell "still
 happening now" from "happened at some point since the attach".
 
