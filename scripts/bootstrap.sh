@@ -2,12 +2,12 @@
 #
 # Skyline Speeder -- remote bootstrap.
 #
-#   curl -fsSL https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash
 #
 # On Alpine, which has neither curl nor bash (nor sudo) until somebody installs
 # them, as root:
 #
-#   wget -qO- https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh | sh
+#   wget -qO- https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sh
 #
 # Fetches the source tree to a stable location and hands off to install.sh.
 # By default install.sh then installs the latest published release: CO-RE
@@ -36,7 +36,7 @@
 #   --ref <git-ref>     tag, branch or commit to install (default: the latest
 #                       release; main for the development tree)
 #   --repo <owner/name> repository to fetch the tree and take releases from
-#                       (default: CYBERVERSE-Research/skyline-speeder)
+#                       (default: shigalin/skyline-speeder)
 #   --src-dir <path>    where the tree lands (default: /usr/local/src/skyline-speeder)
 #
 # Any other argument is forwarded to install.sh verbatim (on Alpine the pipe
@@ -384,7 +384,7 @@ fb_on_exit() {
 # skyline-speeder-<tag>-source.tar.gz and its `ssh-keygen -Y sign` signature,
 # and a tree fetched for a release tag is unpacked only once that verifies.
 # Only the releases from before signing, by name, may come without one.
-RELEASE_SIGNING_KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMHUlrw08jlUCQxQWBhNglTOtpuAKOrBsBCnyUkWG0ex'
+RELEASE_SIGNING_KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH4KPR3b5HlcqI382rMnvM9I2rRvQhk0PswPINUnsgVO'
 RELEASE_SIGNING_NAMESPACE=skyline-speeder-release
 UNSIGNED_RELEASES="v0.1.0 v0.2.0 v0.3.0 v0.4.0 v0.4.1 v0.4.2 v0.4.3 v0.4.4 v0.5.0 v0.5.1 v0.5.2 v0.5.3 v0.5.4 v0.5.5"
 
@@ -394,7 +394,7 @@ main() {
     STAGE="checking the arguments" FAIL_MESSAGE='' FB_ARMED=0 FB_INTERRUPTED=0 TMP=''
     trap fb_on_exit EXIT
     trap 'FB_INTERRUPTED=1; exit 130' INT TERM
-    REPO="${SKYLINE_REPO:-CYBERVERSE-Research/skyline-speeder}"
+    REPO="${SKYLINE_REPO:-shigalin/skyline-speeder}"
     # Empty: the latest release, looked up once curl is there.
     REF="${SKYLINE_REF:-}"
     SRC_DIR="${SKYLINE_SRC_DIR:-/usr/local/src/skyline-speeder}"
@@ -697,7 +697,7 @@ main() {
     # A later run of the kept installer has none of this environment, so a
     # --repo install says which repository to keep upgrading from.
     REPO_ENV=''
-    [ "$REPO" = CYBERVERSE-Research/skyline-speeder ] || REPO_ENV="SKYLINE_REPO=$REPO "
+    [ "$REPO" = shigalin/skyline-speeder ] || REPO_ENV="SKYLINE_REPO=$REPO "
     echo
     ok "installer kept at $SRC_DIR -- upgrade or remove from there:"
     echo "     ${SUDO}${REPO_ENV}$SRC_DIR/install.sh               # upgrade to the latest release"

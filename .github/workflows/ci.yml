@@ -6,7 +6,8 @@
 #   CAN   compile the three CO-RE BPF objects -- against the runner's own
 #         kernel BTF, and against the pinned reference header the release
 #         builds with -- build and test the Rust control plane, lint the
-#         shell scripts, run the experiment-harness unit tests.
+#         shell scripts, run the experiment-harness unit tests. Main pushes and
+#         manual runs also package both builds for unsigned local testing.
 #   CANNOT load any BPF object: no job runs the kernel verifier, so a green
 #         check says nothing about whether the objects load. That is checked by
 #         hand on a test host running a supported kernel (6.12 or later; the
@@ -67,29 +68,92 @@ jobs:
       - name: Unit tests
         run: cargo test --workspace --locked
 
-  # The build release.yml makes for the -musl artifact (Alpine), run on every
-  # pull request as well: a change that breaks it fails here, not at tag time,
-  # where a failed release job publishes nothing at all.
-  musl:
-    name: Rust on musl (build in Alpine 3.21, run in clean Alpine)
+  # Keep the two distribution checks on pull requests. For main and manual
+  # runs, package exactly the binaries tested here, sharing one BPF build.
+  prebuilt:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
+    needs: bpf-reference
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - libc: musl
+            name: Rust on musl (build in Alpine 3.21, run in clean Alpine)
+            package: skyline-speeder-x86_64-musl
+          - libc: glibc
+            name: Rust on old glibc (build in AlmaLinux 9, run in clean containers)
+            package: skyline-speeder-x86_64
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Build and run
-        run: infra/build-musl.sh
+        run: infra/build-${{ matrix.libc }}.sh
 
-  # The build release.yml makes for the glibc artifact, for the same reason: in
-  # a container with the oldest glibc the artifact is installed on, then run in
-  # clean containers of the distributions that have it.
-  glibc:
-    name: Rust on old glibc (build in AlmaLinux 9, run in clean containers)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Download the Linux 6.12 reference build
+        if: github.event_name != 'pull_request'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bpf-reference-${{ github.sha }}
+          path: build/bpf
+          digest-mismatch: error
 
-      - name: Build and run
-        run: infra/build-glibc.sh
+      # Match install.sh's prebuilt layout. CI never receives the release key.
+      - name: Assemble the unsigned test package
+        if: github.event_name != 'pull_request'
+        env:
+          NAME: ${{ matrix.package }}
+          LIBC: ${{ matrix.libc }}
+          REFERENCE_SHA256: ${{ needs.bpf-reference.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test -n "$REFERENCE_SHA256"
+          bin="target/$LIBC/release"
+          mkdir -p "$NAME"/{bin,bpf,config,packaging/openrc,infra}
+          install -m 0755 "$bin/skyline-speederd" "$bin/ssctl" "$NAME/bin/"
+          install -m 0644 build/bpf/skyline_{cc,policy,tc}.bpf.o "$NAME/bpf/"
+          install -m 0644 config/speeder-guest.toml "$NAME/config/speeder.toml"
+          install -m 0644 packaging/*.service "$NAME/packaging/"
+          install -m 0755 packaging/openrc/skyline-{speederd,speeder-enable} "$NAME/packaging/openrc/"
+          install -m 0755 infra/boot-{enable,disable}.sh infra/run-in-skyline-cgroup.sh \
+            infra/{apply-guest-profile,collect-guest-metrics,snapshot-skyline-events}.sh "$NAME/infra/"
+          {
+            printf '%s\n' "tag=ci-$GITHUB_SHA" "commit=$GITHUB_SHA" "arch=x86_64" "libc=$LIBC" \
+              "built_in=$(cat "target/$LIBC/BUILT_IN")" "built_on_runner_kernel=$(uname -r)" \
+              "reference_vmlinux_sha256=$REFERENCE_SHA256" "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            sha256sum "$NAME"/bin/* "$NAME"/bpf/*.bpf.o
+          } > "$NAME/MANIFEST"
+          tar -czf "$NAME.tar.gz" "$NAME"
+          sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+
+      - name: Upload the package and matching installer
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ${{ matrix.package }}-${{ github.sha }}
+          path: |
+            ${{ matrix.package }}.tar.gz
+            ${{ matrix.package }}.tar.gz.sha256
+            install.sh
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Show how to test this build
+        if: github.event_name != 'pull_request'
+        env:
+          NAME: ${{ matrix.package }}
+          LIBC: ${{ matrix.libc }}
+        run: |
+          {
+            echo "### Unsigned x86_64 test package ($LIBC)"
+            echo "Use only a trusted run. Extract the Actions ZIP and run as root in that directory."
+            echo 'The checksum detects corruption. It does not authenticate the publisher.'
+            echo '```bash'
+            echo "sha256sum -c $NAME.tar.gz.sha256 && \\"
+            echo "  SKYLINE_ARTIFACT_URL=\"\$PWD/$NAME.tar.gz\" SKYLINE_ALLOW_UNSIGNED=yes bash ./install.sh --prebuilt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   bpf:
     name: BPF (CO-RE compile only)
@@ -191,6 +255,8 @@ jobs:
   bpf-reference:
     name: BPF (compile against the release's reference header)
     runs-on: ubuntu-24.04
+    outputs:
+      sha256: ${{ steps.reference.outputs.sha256 }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
@@ -199,10 +265,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang llvm libbpf-dev
 
-      # The same fetch and checks as release.yml's, from the same repository
-      # variables. A pull request from a fork gets no variables: then this
-      # says so and compiles nothing, rather than failing a change it cannot
-      # check.
+      # Forks without release variables use the upstream 6.12 asset and
+      # its pinned digest together. Never package the runner BTF build.
       - name: Fetch the pinned reference vmlinux.h
         id: reference
         env:
@@ -210,24 +274,25 @@ jobs:
           REFERENCE_SHA256: ${{ vars.SKYLINE_REFERENCE_VMLINUX_SHA256 }}
         run: |
           set -euo pipefail
-          if [ -z "${REFERENCE_URL:-}" ] || [ -z "${REFERENCE_SHA256:-}" ]; then
-            echo "::warning::SKYLINE_REFERENCE_VMLINUX_URL and SKYLINE_REFERENCE_VMLINUX_SHA256 are not available to this run, so the release's compile path was not checked"
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          if [ -z "$REFERENCE_URL" ] && [ -z "$REFERENCE_SHA256" ]; then
+            REFERENCE_URL=https://github.com/CYBERVERSE-Research/skyline-speeder/releases/download/reference-vmlinux-6.12/vmlinux-6.12-amd64.h.gz
+            REFERENCE_SHA256=903fbd0285763d46950b3f1ab794c655279370f830117b479b3e0b40ef1ac9bc
+          fi
+          if [[ -z "$REFERENCE_URL" || ! "$REFERENCE_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::Set both SKYLINE_REFERENCE_VMLINUX_URL and SKYLINE_REFERENCE_VMLINUX_SHA256 or leave both unset"
+            exit 1
           fi
           curl -fsSL --proto '=https' --tlsv1.2 -o reference.h.gz "$REFERENCE_URL"
           echo "${REFERENCE_SHA256}  reference.h.gz" | sha256sum -c -
           gunzip -c reference.h.gz > reference-vmlinux.h
           grep -q 'preserve_access_index' reference-vmlinux.h \
             || { echo "::error::reference header lacks the preserve_access_index pragma"; exit 1; }
-          echo "available=true" >> "$GITHUB_OUTPUT"
+          echo "sha256=$REFERENCE_SHA256" >> "$GITHUB_OUTPUT"
 
       - name: Build BPF objects against the reference header
-        if: steps.reference.outputs.available == 'true'
         run: make bpf PREBUILT_VMLINUX_H="$PWD/reference-vmlinux.h"
 
       - name: Assert CO-RE relocations are present
-        if: steps.reference.outputs.available == 'true'
         run: |
           set -euo pipefail
           for object in build/bpf/*.bpf.o; do
@@ -235,6 +300,15 @@ jobs:
               || { echo "::error::$object has no .BTF.ext section"; exit 1; }
             echo "ok   $object"
           done
+
+      - name: Share the reference objects with both package builds
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: bpf-reference-${{ github.sha }}
+          path: build/bpf/*.bpf.o
+          if-no-files-found: error
+          retention-days: 14
 
   shell:
     name: Shell (shellcheck, syntax)

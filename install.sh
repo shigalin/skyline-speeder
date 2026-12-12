@@ -120,7 +120,7 @@ ENABLE=1
 SOURCE=auto           # auto | build | prebuilt; auto is resolved below
 RELEASE_TAG=          # empty means "latest"
 RESTORE=bbr-fq        # bbr-fq | pre-install: what --uninstall leaves behind
-REPO_SLUG=${SKYLINE_REPO:-CYBERVERSE-Research/skyline-speeder}
+REPO_SLUG=${SKYLINE_REPO:-shigalin/skyline-speeder}
 case "${SKYLINE_VERBOSE:-0}" in 1|yes|true) VERBOSE=1 ;; *) VERBOSE=0 ;; esac
 LOG=/var/log/skyline-speeder-install.log
 CFG=/etc/skyline-speeder/speeder.toml
@@ -162,7 +162,7 @@ SVC_SUFFIX=     # ".service" under systemd, so messages name the unit as before
 SUDO=           # "sudo " where the host has sudo: the prefix of every command we print
 ADDED_COUNT=0      # packages recorded in $ADDED_PKGS after this run
 ADDED_REMOVABLE=0  # of those, the ones an uninstall would actually remove
-GUIDE_URL=https://github.com/CYBERVERSE-Research/skyline-speeder/blob/main/docs/usage.md
+GUIDE_URL=https://github.com/${REPO_SLUG}/blob/main/docs/usage.md
 # What the published artifacts can run on. release.yml builds them for x86_64
 # only. The glibc build comes out of an AlmaLinux 9 container
 # (infra/build-glibc.sh), whose glibc is 2.34 -- the oldest among the
@@ -193,7 +193,7 @@ PREBUILT_MUSL_MIN=1.2.5
 # scripts/bootstrap.sh carries the same key, and CI's shell job checks the two
 # copies agree; release.yml refuses to publish a signature this key does not
 # verify.
-RELEASE_SIGNING_KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMHUlrw08jlUCQxQWBhNglTOtpuAKOrBsBCnyUkWG0ex'
+RELEASE_SIGNING_KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH4KPR3b5HlcqI382rMnvM9I2rRvQhk0PswPINUnsgVO'
 RELEASE_SIGNING_NAMESPACE=skyline-speeder-release
 # The releases published before signing began, which carry only a .sha256.
 # Only these tags may be installed without a signature: any other one, the
