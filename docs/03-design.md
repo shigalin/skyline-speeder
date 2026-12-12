@@ -87,9 +87,9 @@ The fields fall into six categories:
 
 | Category | Representative fields | Consumers |
 |---|---|---|
-| Congestion/bandwidth estimates | `min_rtt_us`/`min_srtt_us`/`bw_bps`/`bw_samples[10]`/`next_round_delivered` | The underlying estimators shared by all modules |
+| Congestion/bandwidth estimates | `min_rtt_us`/`min_srtt_us`/`bw_bps`/`bw_samples[20]`/`next_round_delivered` | The underlying estimators shared by all modules |
 | State machine state | `mode` (STARTUP/CRUISE), `plateau_rounds`, `queue_clamped` | M2 |
-| Loss-rate signal | `loss_rate_permille`, `last_lost`, `last_loss_rate_delivered` | Consumed by M3; the computation itself is independent of `feature_mask` |
+| Loss-rate signal | `loss_rate_ppm`, `last_lost`, `last_loss_rate_delivered` | Consumed by M3; the computation itself is independent of `feature_mask` |
 | CUBIC growth core state (M2-off path only) | `w_max`, `epoch_start_ns`, `epoch_k_ms`, `tcp_cwnd`, `ack_cnt` | The framework layer's CUBIC growth core + the window cut when M2 is off |
 | PRR state (M2-off path only) | `prior_cwnd`, `prr_delivered`, `recovery_active` (the amount already sent is read from the kernel's `tp->prr_out`) | The framework layer's PRR implementation; bypassed entirely when M2 is on |
 | Configuration copy | `config`, `config_seq` | Every coefficient this connection reads comes from this copy, which is updated only at connection start and on round boundaries (section 11) |
@@ -103,7 +103,7 @@ estimate" in section 6), `next_round_delivered` (the delivery count at the start
 The first timed ACK whose packet was sent with a delivery count at or above that mark starts the next round.
 With continuous data this takes roughly one RTT. The bandwidth filter, loss estimate, STARTUP plateau check,
 guardrail and configuration updates share this boundary. The bandwidth filter advances only on measured rounds.
-The loss estimate `loss_rate_permille` is an exponential moving average with alpha=1/4.
+The loss estimate `loss_rate_ppm` is an exponential moving average with alpha=1/8.
 
 ## 4. The neutral baseline: the framework layer with all modules off
 
@@ -332,9 +332,9 @@ delay more conservative and introduces no risk of overestimation; the problem th
 computed threshold is too small and easily triggered by scheduling noise is covered by the fixed lower bound
 `max_queue_delay_ms` in the threshold formula.
 
-**Bandwidth estimate**: at the end of each round the peak delivery rate is stored in a sliding window of length 10,
-and the estimate is the maximum within the window (the `bw_window_rtts` most recent slots), using only samples not
-limited by the application. This estimator inherently and systematically underestimates by a factor of `1-p` (`p`
+**Bandwidth estimate**: each measured round adds its peak delivery rate to a 20-slot filter. The estimate takes
+the maximum over the most recent `bw_window_rtts` slots (12 by default) and any higher sample in the current
+round. Application-limited samples are excluded. This estimator systematically underestimates by a factor of `1-p` (`p`
 being the loss rate); see M3's compensation in section 7.
 
 Samples whose interval (`rate_sample.interval_us`) exceeds `2 × srtt` are not accepted either: such a sample spans a
@@ -403,14 +403,15 @@ for the part that `bw_bps` systematically underestimates. `bw_bps` is a filter o
 loss rate `p`, sustaining a delivery rate `B` actually requires sustaining about `B/(1-p)` worth of bytes in flight --
 every place that derives a cwnd target or pacing rate from `bw_bps` naturally underestimates by a factor of `(1-p)`.
 
-**Loss-rate signal**: `flow->loss_rate_permille` is updated once per round (the increase in `tp->lost` divided by the
-increase in `tp->lost+tp->delivered`, exponential moving average, alpha=1/4) -- this computation is independent of
-`feature_mask` and runs even with M3 off; nobody reads it then.
+**Loss-rate signal**: each round measures the increase in `tp->lost` divided by the combined increases in
+`tp->lost` and `tp->delivered`. The EMA (alpha=1/8, about 8 RTT) keeps this fraction in parts per million
+in `flow->loss_rate_ppm`, even with M3 off. M3 rounds to the nearest permille only when computing the
+compensation factor. This lets steady losses below 8‰ accumulate from zero.
 
 **Compensation factor**:
 
 ```
-p = min(measured loss_rate_permille, loss_inflation_max_ratio converted to permille, 500‰ cap)
+p = min(round(loss_rate_ppm / 1000), loss_inflation_max_ratio converted to permille, 500‰ cap)
 compensation factor = 1000 × 1000 / (1000 - p)   # i.e. 1/(1-p)
 ```
 
@@ -693,6 +694,11 @@ groups that work together:
 - **Open up the "throttle"**: `cruise_pacing_gain` 1.1 → 1.25, `cruise_inflight_gain` 2.0 → 3.0, STARTUP exit
   criterion 3 rounds / 25% → 5 rounds / 20%. CRUISE is the end state and has no periodic probing, so the bandwidth
   estimate can be refreshed upward only by a pacing gain > 1.0.
+
+These round counts were chosen when a round lasted about two RTT. From ABI 9 a round lasts about one RTT (section 3),
+so the shipped values doubled to keep the same lengths in RTT: `bw_window_rtts` 6 → 12 and `startup_plateau_rtts`
+5 → 10, and the loss EMA's alpha went from 1/4 to 1/8. The guardrail is still decided once per round, now about once
+per RTT.
 
 The defaults have changed in two more places since then, outside this tuning: `min_cwnd_packets` 4 → 32 (0.4.0; the
 same floor also applies to the branch with no bandwidth estimate yet after an RTO, section 6), and first-flight

@@ -19,7 +19,13 @@ use thiserror::Error;
 /// `bpf/include/skyline_abi.h`'s top-of-file comment for what the current
 /// layout encodes (target deployment envelope, M2/M3 semantics, the
 /// queue-delay/ECN guardrail's `guardrail_gain_permille`).
-pub const ABI_VERSION: u32 = 8;
+pub const ABI_VERSION: u32 = 9;
+
+/// `SKYLINE_BW_SAMPLES` in `bpf/include/skyline_abi.h`: the slots of the
+/// per-flow bandwidth filter, and so the largest `bw_window_rtts`. 20 from ABI
+/// 9 on, when rounds shortened from about two RTT to about one and the window
+/// doubled its round count to keep its length.
+pub const BW_WINDOW_ROUNDS_MAX: u32 = 20;
 
 /// The congestion control algorithm name skyline_cc registers under. Must stay
 /// byte-identical to `.name` in bpf/skyline_cc.bpf.c -- the kernel matches the
@@ -767,9 +773,9 @@ impl SkylineConfig {
                 "min_cwnd_packets must not exceed max_cwnd_packets",
             ));
         }
-        if !(1..=10).contains(&self.adaptive_cwnd.bw_window_rtts) {
+        if !(1..=BW_WINDOW_ROUNDS_MAX).contains(&self.adaptive_cwnd.bw_window_rtts) {
             return Err(ConfigError::Invalid(
-                "bw_window_rtts must be between 1 and 10",
+                "bw_window_rtts must be between 1 and 20",
             ));
         }
         if self.feature_mask().contains(FeatureMask::PACING) && self.max_pacing_mbps == 0 {
@@ -2472,7 +2478,11 @@ mod tests {
     #[test]
     fn misspelt_keys_and_tables_are_all_refused() {
         let text = shipped_text()
-            .replacen("bw_window_rtts = 6", "bw_window_rtts = 6\nbw_window = 6", 1)
+            .replacen(
+                "bw_window_rtts = 12",
+                "bw_window_rtts = 12\nbw_window = 12",
+                1,
+            )
             .replacen("\n[guard]\n", "\n[gaurd]\n", 1);
         assert_eq!(
             SkylineConfig::from_toml(&text)

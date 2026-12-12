@@ -341,7 +341,7 @@ static __always_inline void skyline_reset_generation(struct skyline_flow_state *
     flow->prior_round_bw_bps = 0;
     flow->round_rate_bps = 0;
 #pragma unroll
-    for (int index = 0; index < 10; index++)
+    for (int index = 0; index < SKYLINE_BW_SAMPLES; index++)
         flow->bw_samples[index] = 0;
     flow->next_round_delivered = tp->delivered;
     flow->epoch_start_ns = bpf_ktime_get_ns();
@@ -355,7 +355,7 @@ static __always_inline void skyline_reset_generation(struct skyline_flow_state *
     flow->tcp_cwnd = tp->snd_cwnd;
     flow->ack_cnt = 0;
     flow->recovery_active = 0;
-    flow->loss_rate_permille = 0;
+    flow->loss_rate_ppm = 0;
     flow->last_lost = tp->lost;
     flow->last_loss_rate_delivered = tp->delivered;
     flow->queue_clamped = 0;
@@ -438,7 +438,8 @@ static __always_inline __u32 skyline_loss_inflation_permille(struct skyline_flow
         return 1000U;
     if (!config->loss_inflation_max_permille)
         return 1000U;
-    p = min_t(__u32, flow->loss_rate_permille, config->loss_inflation_max_permille);
+    p = (flow->loss_rate_ppm + 500U) / 1000U;
+    p = min_t(__u32, p, config->loss_inflation_max_permille);
     p = min_t(__u32, p, SKYLINE_LOSS_INFLATION_MAX_PERMILLE);
     return 1000U * 1000U / (1000U - p);
 }
@@ -554,17 +555,17 @@ static __always_inline bool skyline_update_model(struct sock *sk,
     }
 
     if (new_round && flow->round_rate_bps) {
-        __u32 window = min_t(__u32, config->bw_window_rtts, 10U);
+        __u32 window = min_t(__u32, config->bw_window_rtts, SKYLINE_BW_SAMPLES);
         __u64 maximum = 0;
 
 #pragma unroll
-        for (int offset = 9; offset > 0; offset--)
+        for (int offset = SKYLINE_BW_SAMPLES - 1; offset > 0; offset--)
             flow->bw_samples[offset] = flow->bw_samples[offset - 1];
         flow->bw_samples[0] = flow->round_rate_bps;
         flow->round_rate_bps = 0;
         measured_round = true;
 #pragma unroll
-        for (int offset = 0; offset < 10; offset++) {
+        for (int offset = 0; offset < SKYLINE_BW_SAMPLES; offset++) {
             if ((__u32)offset < window &&
                 flow->bw_samples[offset] > maximum)
                 maximum = flow->bw_samples[offset];
@@ -594,8 +595,10 @@ static __always_inline bool skyline_update_model(struct sock *sk,
             flow->bw_bps = rate_bps;
     }
 
-    /* M3's role: per-flow loss-rate EMA (permille, alpha=1/4 -> ~4-round
-     * time constant), the shared signal skyline_loss_inflation_permille() reads.
+    /* M3's role: per-flow loss-rate EMA (permille, alpha=1/8 -> ~8-round
+     * time constant, about 8 RTT: 1/4 over rounds of about two RTT before
+     * ABI 9, kept the same in time when rounds shortened), the shared
+     * signal skyline_loss_inflation_permille() reads.
      * Deliberately computed unconditionally (not gated on any feature mask)
      * so a modules=[adaptive-cwnd] ablation profile (M3 off) still measures
      * the same underlying loss rate that a modules=[...,loss-classifier]
@@ -609,10 +612,13 @@ static __always_inline bool skyline_update_model(struct sock *sk,
     if (new_round) {
         __u32 lost_delta = tp->lost - flow->last_lost;
         __u32 delivered_delta = tp->delivered - flow->last_loss_rate_delivered;
-        __u32 total = lost_delta + delivered_delta;
-        __u32 sample_permille = total ? 1000U * lost_delta / total : 0U;
+        __u64 total = (__u64)lost_delta + delivered_delta;
+        __u32 sample_ppm = total ? 1000000ULL * lost_delta / total : 0U;
 
-        flow->loss_rate_permille = (flow->loss_rate_permille * 3U + sample_permille) / 4U;
+        /* In whole permille a steady loss below 8 permille could never
+         * lift this EMA off zero. Round only when M3 consumes the result.
+         */
+        flow->loss_rate_ppm = (flow->loss_rate_ppm * 7U + sample_ppm) / 8U;
         flow->last_lost = tp->lost;
         flow->last_loss_rate_delivered = tp->delivered;
     }

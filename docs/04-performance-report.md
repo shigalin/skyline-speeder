@@ -16,6 +16,11 @@ correctness check, not a performance comparison, and is not in this report; see 
 > report remains reproducible. The current shipped defaults are a different set, tuned later on
 > production deployments (see section 12 of `docs/03-design.md`); **they have not been rerun on this
 > test-bed matrix, and none of the numbers in this report apply to them**.
+>
+> **The build measured here counted rounds of about two RTT.** From ABI 9 a round lasts about one RTT, so
+> the round counts below map to twice as many rounds now: `bw_window_rtts` 10 and a 3-round STARTUP exit
+> are pinned in the experiment matrix as 20 and 6, and the loss EMA's alpha became 1/8 instead of 1/4.
+> These keep the measured lengths in RTT; the report has not been rerun with them.
 
 ## 1. Summary and main conclusions
 

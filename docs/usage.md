@@ -167,8 +167,8 @@ sudo ssctl set-module-config \
   --max-pacing-mbps 1200 --max-cwnd-packets 50000 \
   --max-queue-delay-ms 50 --max-queue-delay-ratio 0.5 \
   --initial-cwnd-packets 50 --min-cwnd-packets 32 \
-  --min-rtt-window-s 30 --bw-window-rtts 6 \
-  --startup-plateau-rtts 3 --startup-growth-ratio 0.25 --startup-gain 2.0 \
+  --min-rtt-window-s 30 --bw-window-rtts 12 \
+  --startup-plateau-rtts 6 --startup-growth-ratio 0.25 --startup-gain 2.0 \
   --cruise-inflight-gain 1.5 --cruise-pacing-gain 1.05 \
   --guardrail-gain 0.7 --loss-inflation-max-ratio 0.10
 ```
@@ -186,8 +186,8 @@ sudo ssctl set-module-config \
   --max-pacing-mbps 2000 --max-cwnd-packets 100000 \
   --max-queue-delay-ms 200 --max-queue-delay-ratio 2.0 \
   --initial-cwnd-packets 200 --min-cwnd-packets 32 \
-  --min-rtt-window-s 30 --bw-window-rtts 10 \
-  --startup-plateau-rtts 5 --startup-growth-ratio 0.15 --startup-gain 4.0 \
+  --min-rtt-window-s 30 --bw-window-rtts 20 \
+  --startup-plateau-rtts 10 --startup-growth-ratio 0.15 --startup-gain 4.0 \
   --cruise-inflight-gain 3.0 --cruise-pacing-gain 1.3 \
   --guardrail-gain 1.0 --loss-inflation-max-ratio 0.5
 ```
@@ -203,7 +203,7 @@ What the aggressive preset changes relative to the default preset:
 | `guardrail-gain` | 0.8 | **1.0** | **No longer slows down** when congestion is detected (1.0 = neutral) |
 | `max-queue-delay-ms` / `max-queue-delay-ratio` | 70 / 0.6 | **200 / 2.0** | Queueing delay must be much higher before it counts as "congested" |
 | `loss-inflation-max-ratio` | 0.10 | **0.5** | Loss compensation opened up to sending at most twice as much |
-| `bw-window-rtts` | 6 | **10** | The bandwidth estimate remembers peaks from further back |
+| `bw-window-rtts` | 12 | **20** | The bandwidth estimate remembers peaks from further back |
 | `initial-cwnd-packets` | 100 | **200** | Sends 200 packets as soon as a connection is established |
 | `max-cwnd-packets` / `max-pacing-mbps` | 50000 / 1200 | **100000 / 2000** | Raises both hard caps |
 
@@ -235,13 +235,13 @@ sudo ssctl set-module-config \
   --max-pacing-mbps 1200 --max-cwnd-packets 50000 \
   --max-queue-delay-ms 100 --max-queue-delay-ratio 1.0 \
   --initial-cwnd-packets 100 --min-cwnd-packets 4 \
-  --min-rtt-window-s 10 --bw-window-rtts 10 \
-  --startup-plateau-rtts 3 --startup-growth-ratio 0.25 --startup-gain 3.0 \
+  --min-rtt-window-s 10 --bw-window-rtts 20 \
+  --startup-plateau-rtts 6 --startup-growth-ratio 0.25 --startup-gain 3.0 \
   --cruise-inflight-gain 2.0 --cruise-pacing-gain 1.1 \
   --guardrail-gain 0.8 --loss-inflation-max-ratio 0.5
 ```
 
-These are the coefficients measured as `skyline-best` in the [performance validation report](04-performance-report.md), aimed at links where
+These are the coefficients measured as `skyline-best` in the [performance validation report](04-performance-report.md) (its round counts, 10 and 3, are doubled here because a round now lasts about one RTT instead of two), aimed at links where
 "loss does not mean congestion": loss compensation goes up to sending at most twice as much, and the guardrail is set very loose. The default preset later moved away from them
 because, in a production environment with many concurrent connections where loss came mostly from a full bottleneck, these coefficients sent more the more they lost —
 retransmissions rose markedly and bought no speed. **How to tell**: after switching presets, look at the retransmission share and the number of RTO timeouts (for how, see
@@ -280,7 +280,7 @@ sudo systemctl restart skyline-speederd.service    # the attach unit restarts al
 
 | Parameter | Allowed range | Notes |
 |---|---|---|
-| `--bw-window-rtts` | **1 – 10** | Default 6; 10 is a hard cap |
+| `--bw-window-rtts` | **1 – 20** | Default 12; 20 is a hard cap (the slots of the per-flow filter) |
 | `--loss-inflation-max-ratio` | **0 – 0.5** | Default 0.10; 0.5 is the cap hard-coded on the BPF side (500‰) |
 | `--guardrail-gain` | 0 – 1.0 | 1.0 = only cancels the boost, never slows down; 0 has the same effect as 1.0 (it does not turn the guardrail off) |
 | `--startup-growth-ratio` | 0 – 1.0 | |
@@ -306,8 +306,8 @@ sudo ssctl set-module-config \
   --max-pacing-mbps 1200 --max-cwnd-packets 50000 \
   --max-queue-delay-ms 70 --max-queue-delay-ratio 0.6 \
   --initial-cwnd-packets 100 --min-cwnd-packets 32 \
-  --min-rtt-window-s 30 --bw-window-rtts 6 \
-  --startup-plateau-rtts 5 --startup-growth-ratio 0.20 --startup-gain 3.0 \
+  --min-rtt-window-s 30 --bw-window-rtts 12 \
+  --startup-plateau-rtts 10 --startup-growth-ratio 0.20 --startup-gain 3.0 \
   --cruise-inflight-gain 3.0 --cruise-pacing-gain 1.25 \
   --guardrail-gain 0.9 \
   --loss-inflation-max-ratio 0.10
@@ -602,8 +602,8 @@ sudo ssctl set-module-config \
   --max-pacing-mbps 1200 --max-cwnd-packets 50000 \
   --max-queue-delay-ms 50 --max-queue-delay-ratio 0.5 \
   --initial-cwnd-packets 100 --min-cwnd-packets 32 \
-  --min-rtt-window-s 30 --bw-window-rtts 6 \
-  --startup-plateau-rtts 5 --startup-growth-ratio 0.20 --startup-gain 3.0 \
+  --min-rtt-window-s 30 --bw-window-rtts 12 \
+  --startup-plateau-rtts 10 --startup-growth-ratio 0.20 --startup-gain 3.0 \
   --cruise-inflight-gain 3.0 --cruise-pacing-gain 1.05 \
   --guardrail-gain 0.7 \
   --loss-inflation-max-ratio 0.10

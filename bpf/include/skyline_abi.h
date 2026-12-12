@@ -33,7 +33,13 @@
  * skyline_set_cwnd_target()/skyline_apply_pacing() use (`guardrail_gain_permille`),
  * not by cutting cwnd.
  */
-#define SKYLINE_ABI_VERSION 8
+#define SKYLINE_ABI_VERSION 9
+/* Slots in skyline_flow_state.bw_samples, and so the largest bw_window_rtts.
+ * 20 since ABI 9: rounds became about one RTT long there instead of about two,
+ * and the window kept its length in round trips by doubling its round count
+ * (the shipped 6 became 12; the test bed's 10 became 20).
+ */
+#define SKYLINE_BW_SAMPLES 20
 #define SKYLINE_EVENT_RING_SIZE (1U << 20)
 
 enum skyline_feature {
@@ -234,7 +240,7 @@ struct skyline_flow_state {
     __u64 bw_bps;
     __u64 prior_round_bw_bps;
     __u64 round_rate_bps;
-    __u64 bw_samples[10];
+    __u64 bw_samples[SKYLINE_BW_SAMPLES];
     /* K (the cubic-curve time-to-reach-w_max constant, milliseconds),
      * frozen once per growth epoch by skyline_cubic_target() the first time it
      * runs after flow->epoch_start_ns is reset to 0. Must NOT be recomputed
@@ -273,16 +279,15 @@ struct skyline_flow_state {
      * there is nothing to restore on exit.
      */
     __u32 recovery_active;
-    /* EMA (permille, alpha=1/4 -> ~4-round time constant) of this flow's
-     * own measured loss
-     * rate -- fraction of tp->lost growth over tp->delivered growth, updated
+    /* EMA in parts per million (alpha=1/8, about 8 RTT) of this flow's
+     * measured loss rate, lost / (lost + delivered) for the round. Updated
      * once per round in skyline_update_model() independently of every feature
      * gate (so skyline_loss_inflation_permille(), an M3 consumer, gets a valid
      * signal even with M2 off). See skyline_loss_inflation_permille().
      */
-    __u32 loss_rate_permille;
+    __u32 loss_rate_ppm;
     /* tp->lost / tp->delivered snapshots from the previous round, consumed
-     * by the loss_rate_permille update above to compute this round's delta.
+     * by the loss_rate_ppm update above to compute this round's delta.
      */
     __u32 last_lost;
     __u32 last_loss_rate_delivered;

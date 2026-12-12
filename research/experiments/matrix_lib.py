@@ -423,8 +423,10 @@ def _parse_module_config(item: dict[str, Any]) -> ModuleConfigSpec:
         max_queue_delay_ratio=float(item.get("max_queue_delay_ratio", 1.0)),
         initial_cwnd_packets=int(item.get("initial_cwnd_packets", 100)),
         min_rtt_window_s=int(item.get("min_rtt_window_s", 10)),
-        bw_window_rtts=int(item.get("bw_window_rtts", 10)),
-        startup_plateau_rtts=int(item.get("startup_plateau_rtts", 3)),
+        # 20 and 6 rounds of about one RTT are the 10 and 3 rounds of about
+        # two RTT the report measured, before ABI 9 shortened the round.
+        bw_window_rtts=int(item.get("bw_window_rtts", 20)),
+        startup_plateau_rtts=int(item.get("startup_plateau_rtts", 6)),
         startup_growth_ratio=float(item.get("startup_growth_ratio", 0.25)),
         startup_gain=float(item.get("startup_gain", 3.0)),
         # Deliberately NOT config/speeder.toml's shipped defaults: every
@@ -670,10 +672,10 @@ def validate_manifest(manifest: Manifest) -> None:
                     f"profile {profile.id} module_config.min_cwnd_packets "
                     "must be between 4 and max_cwnd_packets"
                 )
-            if not 1 <= module_config.bw_window_rtts <= 10:
+            if not 1 <= module_config.bw_window_rtts <= 20:
                 raise ValueError(
                     f"profile {profile.id} module_config.bw_window_rtts "
-                    "must be between 1 and 10"
+                    "must be between 1 and 20"
                 )
     for scenario in manifest.scenarios:
         if scenario.loss_model not in KNOWN_LOSS_MODELS:

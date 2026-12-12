@@ -34,8 +34,8 @@ min_cwnd_packets = 32
 # docs/04-performance-report.md measured, so that report stays reproducible.
 [adaptive_cwnd]
 min_rtt_window_s = 30
-bw_window_rtts = 6
-startup_plateau_rtts = 5
+bw_window_rtts = 12
+startup_plateau_rtts = 10
 startup_growth_ratio = 0.20
 startup_gain = 3.0
 cruise_inflight_gain = 3.0

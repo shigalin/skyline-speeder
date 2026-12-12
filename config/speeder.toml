@@ -85,15 +85,18 @@ min_rtt_window_s = 30
 # The bandwidth estimate is the peak of the last few rounds: the longer the
 # window, the longer it remembers samples inflated by ACK compression and rates
 # from before the bottleneck narrowed, and the easier the pacing rate drifts
-# away from what the link delivers now.
-bw_window_rtts = 6
+# away from what the link delivers now. A round is about one RTT; 12 keeps the
+# window of about 12 RTT that the production tuning chose as 6 rounds of about
+# two RTT each (before ABI 9). 1..=20.
+bw_window_rtts = 12
 # STARTUP exit: this many consecutive rounds of bandwidth growth below
 # startup_growth_ratio. Only rounds that put a sample into the bandwidth filter
 # count: a round that was application-limited throughout is not "no growth"
 # (since 0.5.1; before, a few small responses on a long-lived connection could
 # send a flow into CRUISE for good with too low an estimate). A test that fires
-# too early does the same.
-startup_plateau_rtts = 5
+# too early does the same. 10 rounds of about one RTT keep the 5 rounds of
+# about two RTT the production tuning chose (before ABI 9).
+startup_plateau_rtts = 10
 startup_growth_ratio = 0.20
 # The single gain of SKYLINE_MODE_STARTUP (shared by the cwnd target and the
 # pacing rate).

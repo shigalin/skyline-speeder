@@ -335,7 +335,7 @@ version number would force most changes to drag the other sections along:
 
 | Constant | Covers |
 |---|---|
-| `SKYLINE_ABI_VERSION` | The M2/M3/M4 coefficient structure (`KernelConfig`) and the decision counters (`SkylineMetrics`) |
+| `SKYLINE_ABI_VERSION` | The M2/M3/M4 coefficient structure (`KernelConfig`), the decision counters (`SkylineMetrics`) and the per-flow state (`skyline_flow_state`; version 9 grew its bandwidth filter from 10 slots to 20) |
 | `SKYLINE_RTO_TUNING_ABI_VERSION` | The M1 tier-2 dynamic RTO structure (`KernelRtoTuning`) |
 | `SKYLINE_RETRANSMIT_DSCP_ABI_VERSION` | The DSCP marking structures (`KernelRetransmitDscpConfig`/`KernelRetransmitDscpStats`) |
 | `SKYLINE_REDUNDANCY_ABI_VERSION` | The first-flight redundancy structures (`KernelRedundancyConfig`/`RedundancyStats`) |
@@ -423,7 +423,7 @@ the file have no effect; when downgrading to 0.5.0 or newer, first remove the ke
 | Field | Type | Description |
 |---|---|---|
 | `min_rtt_window_s` | u32 | Length of the minimum-RTT sliding window (seconds), range 1-4294 (from 0.5.2 on: `0` makes the base RTT always equal the current RTT, so the queue-delay guardrail never sees any queueing; the kernel side stores it in 32-bit microseconds) |
-| `bw_window_rtts` | u32 | Length of the bandwidth estimate window: the number of rounds in which a sample entered the filter (a round is about one RTT during continuous transfers, `docs/03-design.md` section 3), range 1-10 |
+| `bw_window_rtts` | u32 | Length of the bandwidth estimate window: the number of rounds in which a sample entered the filter (a round is about one RTT during continuous transfers, `docs/03-design.md` section 3), range 1-20 (from ABI 9; 1-10 before, when a round was about two RTT) |
 | `startup_plateau_rtts` | u32 | Number of consecutive rounds needed to judge that bandwidth growth has hit a "plateau", which triggers the STARTUP→CRUISE switch; only rounds in which a sample entered the bandwidth filter count, and a round that is application-limited throughout does not (from 0.5.1 on) |
 | `startup_growth_ratio` | f64 | Growth below this ratio counts as a plateau, range 0.0-1.0 |
 | `startup_gain` | f64 | The single gain in STARTUP, applied to both the cwnd target and the pacing rate, range 1.0-1000 |

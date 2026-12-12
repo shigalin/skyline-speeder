@@ -132,6 +132,9 @@ STATE=/etc/skyline-speeder/pre-install-state
 # (config/speeder.toml, config/speeder-guest.toml) ship: a sync point.
 FALLBACK_REC=/etc/skyline-speeder/installer-fallback-cc
 TEMPLATE_FALLBACK=cubic
+# Round duration and the template counts this installer last chose for $CFG.
+# See round_plan for upgrades and downgrades across ABI 9.
+ROUNDS_REC=/etc/skyline-speeder/installer-rounds
 # The files an installation puts in place outside /etc/skyline-speeder, the
 # ones --uninstall removes: any of them still there means an installation is
 # (install_in_place).
@@ -241,7 +244,7 @@ STEP_NO=0 STEP_TOTAL=0 STEP_NAME= STEP_T0=0 STEP_OPEN=0 STEP_RAN=0 STEP_LOG_LINE
 SPIN_I=0 COLS=80 BG_PID= WORK= FAILED=0 FAIL_MESSAGE= INTERRUPTED=0 APT_SIM=
 # The new daemon, put beside the installed one to be verified before it
 # replaces it; see "Running the kernel verifier". on_exit removes what is left.
-STAGED_DAEMON=
+STAGED_DAEMON= STAGED_CFG=
 
 # Skyline Speeder has no revenue of its own. Every run of this script, and
 # every ssctl command, names who funds it -- once on the way in and once on
@@ -755,6 +758,7 @@ on_exit() {
     [ -z "$WORK" ] || rm -rf "$WORK"
     [ -z "$APT_SIM" ] || rm -f "$APT_SIM"
     [ -z "$STAGED_DAEMON" ] || rm -f "$STAGED_DAEMON"
+    [ -z "$STAGED_CFG" ] || rm -f "$STAGED_CFG"
     # Last: the cleanup above is done whatever the answer, and a Ctrl-C at the
     # question (on_interrupt) skips nothing.
     [ "$FAILED" -eq 0 ] || feedback_offer
@@ -1421,6 +1425,101 @@ fallback_plan() {
     choice=$(boot_fallback_cc)
     [ -n "$choice" ] || return 0
     FB_NEW=${choice%%|*} FB_FROM=${choice#*|}
+}
+
+# Read both counts or rewrite just their digits, preserving comments and
+# quoting. A prebuilt install may have neither Python nor a TOML utility.
+# Decline ambiguous input (including table-like text in multiline strings).
+round_counts() {
+    awk -v pair="$2" '
+        BEGIN { split(pair, target, "/") }
+        /^[[:space:]]*#/ { if (pair) print; next }
+        /"""|\047\047\047/ { ambiguous = 1 }
+        /^[[:space:]]*\[/ {
+            table = ($0 ~ /^[[:space:]]*\[[[:space:]]*(adaptive_cwnd|"adaptive_cwnd"|\047adaptive_cwnd\047)[[:space:]]*\][[:space:]]*(#.*)?$/)
+        }
+        table && /^[[:space:]]*["\047]?(bw_window_rtts|startup_plateau_rtts)["\047]?[[:space:]]*=[[:space:]]*[0-9]+[[:space:]]*(#.*)?$/ {
+            key = ($0 ~ /^[[:space:]]*["\047]?bw_window_rtts/ ? 1 : 2)
+            match($0, /[0-9]+/)
+            value[key] = substr($0, RSTART, RLENGTH)
+            seen[key]++
+            if (pair) $0 = substr($0, 1, RSTART-1) target[key] substr($0, RSTART+RLENGTH)
+        }
+        pair { print }
+        END {
+            if (ambiguous || seen[1] != 1 || seen[2] != 1) exit 1
+            if (!pair) print value[1] "/" value[2]
+        }' "$1"
+}
+
+# Plan before verification, including on downgrade: the old daemon refuses
+# windows above 10. The record distinguishes a previous installer's choice
+# from a pair the operator set later, even if it matches another template.
+round_plan() {
+    local template=$1 file=$2 shipped target record=
+    ROUND_NOW='' ROUND_NEW='' ROUND_RECORD=''
+    shipped=$(round_counts "$template" "") || {
+        warn "cannot identify the round counts in $template; skipping migration"
+        return 0
+    }
+    case "$shipped" in
+        12/10) target=one ;;
+        6/5|10/3) target=two ;;
+        *) warn "unknown template round counts $shipped; skipping migration"; return 0 ;;
+    esac
+    if [ ! -e "$file" ]; then
+        ROUND_RECORD=$target:$shipped
+        return 0
+    fi
+    ROUND_NOW=$(round_counts "$file" "") || {
+        warn "cannot read both round counts in $CFG; check [adaptive_cwnd] manually. No migration will be recorded"
+        return 0
+    }
+    if [ -e "$ROUNDS_REC" ]; then
+        record=$(sed -n 1p "$ROUNDS_REC") || die "cannot read $ROUNDS_REC"
+        case "$record" in
+            "rounds of about one RTT (ABI 9)") [ "$target" != one ] || return 0 ;;
+            "$target":*) return 0 ;;
+            one:"$ROUND_NOW"|two:"$ROUND_NOW") ;;
+            *) ROUND_RECORD=$target:custom ;;
+        esac
+    fi
+    if [ -z "$ROUND_RECORD" ]; then
+        case "$target:$ROUND_NOW" in
+            one:6/5) ROUND_NEW=12/10 ;;
+            one:10/3) ROUND_NEW=20/6 ;;
+            two:12/10) ROUND_NEW=6/5 ;;
+            two:20/6) ROUND_NEW=10/3 ;;
+            one:12/10|one:20/6|two:6/5|two:10/3) ROUND_RECORD=$target:$ROUND_NOW; return 0 ;;
+        esac
+    fi
+    if [ -n "$ROUND_NEW" ]; then
+        ROUND_RECORD=$target:$ROUND_NEW
+        info "bw_window_rtts / startup_plateau_rtts in $CFG would change from $ROUND_NOW to $ROUND_NEW"
+    else
+        ROUND_RECORD=$target:custom
+        if [ "$target" = one ]; then
+            warn "keeping custom round counts $ROUND_NOW in $CFG; for a switch from two RTT to one RTT per round, double both counts to keep their length (bw_window_rtts at most 20)"
+        else
+            warn "keeping custom round counts $ROUND_NOW in $CFG; older releases accept bw_window_rtts at most 10 and use about two RTT per round"
+        fi
+    fi
+}
+
+# Stage on the destination filesystem. A failed write must leave the active
+# file intact. Resolve a symlink so the rename preserves the link itself.
+install_round_counts() {
+    local dest original current
+    dest=$(readlink -f "$CFG") || die "cannot resolve $CFG"
+    STAGED_CFG=$(mktemp "$dest.XXXXXX") || die "cannot stage $CFG"
+    cp -p "$dest" "$STAGED_CFG" && cat "$VERIFY_FROM" >"$STAGED_CFG" \
+        || die "cannot stage the verified round counts for $CFG"
+    original=$(sha256sum <"$WORK/original.toml") || die "cannot read saved configuration"
+    current=$(sha256sum <"$dest") || die "cannot read $CFG"
+    [ "$original" = "$current" ] || die "$CFG changed during verification; retry the install"
+    mv -f "$STAGED_CFG" "$dest" || die "cannot replace $CFG"
+    STAGED_CFG=
+    ok "bw_window_rtts / startup_plateau_rtts changed from $ROUND_NOW to $ROUND_NEW"
 }
 
 # install_in_place: whether anything of INSTALL_PATHS is there -- units,
@@ -3346,16 +3445,21 @@ if [ "$MODE" = check ]; then
     elif [ "$CFG_FRESH" -eq 1 ]; then
         info "a new $CFG would keep the template's fallback_cc: no boot setting selects a congestion control this kernel has"
     elif [ "$FB_MINE" -eq 0 ]; then
-        info "$CFG exists and is kept as it is; its fallback_cc ${FB_NOW:+($FB_NOW) }is not one this installer chose"
+        info "keeping fallback_cc in $CFG: the value ${FB_NOW:+($FB_NOW) }is not one this installer chose"
     elif [ -z "$FB_NEW" ]; then
-        info "$CFG exists and is kept as it is; fallback_cc stays $FB_NOW: no boot setting selects a congestion control this kernel has"
+        info "fallback_cc in $CFG stays $FB_NOW: no boot setting selects a congestion control this kernel has"
     elif [ "$FB_NEW" = "$FB_NOW" ]; then
-        info "$CFG exists and is kept as it is; fallback_cc is $FB_NOW, which $FB_FROM selects at boot"
+        info "fallback_cc in $CFG stays $FB_NOW, which $FB_FROM selects at boot"
     else
-        info "$CFG exists and is kept as it is, but for fallback_cc, still this installer's choice: $FB_NOW would become $FB_NEW, which $FB_FROM selects at boot"
+        info "fallback_cc in $CFG is still this installer's choice: $FB_NOW would become $FB_NEW, which $FB_FROM selects at boot"
     fi
     if [ "$STATE_SPENT" -eq 1 ]; then
         info "$STATE describes an installation that was removed: an install would replace it with what this host runs now"
+    fi
+    if [ "$SOURCE" = build ] && [ -n "$REPO_ROOT" ]; then
+        round_plan "$REPO_ROOT/config/speeder-guest.toml" "$CFG"
+    elif [ -e "$CFG" ]; then
+        info "bw_window_rtts / startup_plateau_rtts in $CFG may change when the target template is available (6/5 <-> 12/10, 10/3 <-> 20/6)"
     fi
     info "preflight complete"
     printf '\n' >&3
@@ -3833,11 +3937,8 @@ fi
 # be, a refused upgrade left the old daemon running beside them -- and that
 # daemon loads skyline_cc.bpf.o from disk again at the first enable after a
 # drain: a half-new pair, which after an ABI change stalls every new
-# connection without an error. The configuration is the installed one or, on
-# a first install, the template, with bpf_dir pointed at the new objects. What
-# "Configuring speeder.toml" changes in it afterwards cannot change the verdict:
-# tc_interface is not validated, and fallback_cc only ever becomes an algorithm
-# this kernel has.
+# connection without an error. Verify the proposed round counts against the
+# target daemon, with bpf_dir pointed at its objects, before installing either.
 step "Running the kernel verifier"
 # Beside the binary it replaces rather than in $WORK, which may be on a noexec
 # /tmp; on the same filesystem, installing it is then a rename.
@@ -3845,7 +3946,16 @@ STAGED_DAEMON=/usr/local/sbin/.skyline-speederd.new
 install -d /usr/local/sbin
 install -m 0755 "$NEW_DAEMON" "$STAGED_DAEMON"
 VERIFY_FROM=$CFG
-if [ "$CFG_FRESH" -eq 1 ] && [ ! -e "$CFG" ]; then
+if [ -e "$CFG" ]; then
+    cp "$CFG" "$WORK/original.toml"
+    round_plan "$TEMPLATE" "$WORK/original.toml"
+    if [ -n "$ROUND_NEW" ]; then
+        VERIFY_FROM=$WORK/rounds.toml
+        round_counts "$WORK/original.toml" "$ROUND_NEW" >"$VERIFY_FROM" \
+            || die "cannot prepare the round counts for $CFG"
+    fi
+elif [ "$CFG_FRESH" -eq 1 ]; then
+    round_plan "$TEMPLATE" "$CFG"
     # Both paths share the test bed's template. Replace its send-buffer
     # opt-out and the comment above it before validation. Older artifacts
     # without the key must stay readable by their own daemon.
@@ -3860,6 +3970,8 @@ if [ "$CFG_FRESH" -eq 1 ] && [ ! -e "$CFG" ]; then
         { printf "%s%s\n", comments, $0; comments = "" }
         END { printf "%s", comments }
     ' "$TEMPLATE" >"$VERIFY_FROM"
+else
+    die "$CFG disappeared during installation; retry the install"
 fi
 # bpf_dir is a required key, one `bpf_dir = "..."` line in every shipped
 # configuration; anything else is refused rather than guessed at.
@@ -3880,9 +3992,20 @@ ok "all BPF objects passed the kernel verifier"
 step "Installing files"
 # Create the verified configuration before either path installs services.
 # install-guest.sh leaves an existing file alone, even on a retry.
-if [ "$VERIFY_FROM" != "$CFG" ] && [ ! -e "$CFG" ]; then
+if [ -n "$ROUND_NEW" ]; then
+    install_round_counts
+elif [ "$VERIFY_FROM" != "$CFG" ]; then
+    [ ! -e "$CFG" ] || die "$CFG appeared during verification; retry the install"
     install -d /etc/skyline-speeder
     install -m 0644 "$VERIFY_FROM" "$CFG"
+fi
+if [ -n "$ROUND_RECORD" ]; then
+    if STAGED_CFG=$(mktemp "$ROUNDS_REC.XXXXXX") && printf '%s\n' "$ROUND_RECORD" >"$STAGED_CFG" \
+        && mv -f "$STAGED_CFG" "$ROUNDS_REC"; then
+        STAGED_CFG=
+    else
+        warn "could not write $ROUNDS_REC; check round counts on the next install"
+    fi
 fi
 if [ "$SOURCE" = prebuilt ]; then
     quietly install_prebuilt_files

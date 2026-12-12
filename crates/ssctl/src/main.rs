@@ -160,9 +160,9 @@ enum Command {
         min_cwnd_packets: u32,
         #[arg(long, default_value_t = 30)]
         min_rtt_window_s: u32,
-        #[arg(long, default_value_t = 6)]
+        #[arg(long, default_value_t = 12)]
         bw_window_rtts: u32,
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = 10)]
         startup_plateau_rtts: u32,
         #[arg(long, default_value_t = 0.20, value_parser = finite)]
         startup_growth_ratio: f64,
