@@ -185,6 +185,16 @@ across restarts".
 sudo ssctl set-module-config
 ```
 
+To install or upgrade and persist all 17 defaults in one step, use an installer that supports this option:
+
+```bash
+sudo ./install.sh --reset-tuning
+```
+
+This also replaces any custom values among the 17 fields. The installer backs up a changed file and
+keeps independent settings such as the enabled modules and the send buffer ceiling. See
+[DEPLOY.md §10.1](../DEPLOY.md#101-hosts-installed-with-the-one-line-install).
+
 **③ The aggressive preset — throughput first** (large file downloads, video distribution, lines confirmed to have random loss)
 
 ```bash

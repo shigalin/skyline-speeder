@@ -78,10 +78,11 @@ sudo ./install.sh --check      # preflight only, changes nothing
 sudo ./install.sh              # the published release (builds only where it cannot run)
 sudo ./install.sh --source     # build this tree from source
 sudo ./install.sh --release v0.6.2   # that published release, or stop
+sudo ./install.sh --reset-tuning     # install or upgrade with the target version's 17 tuning defaults
 sudo ./install.sh --uninstall --restore-pre-install   # remove, and put back the congestion control and qdisc from before
 ```
 
-To upgrade, run the installer again. It drains live flows for up to 60 seconds and attaches `skyline_cc` again. Fresh installs use `cruise_pacing_gain = 1.10`. Upgrades keep the value in your configuration file.
+To upgrade, run the installer again. It drains live flows for up to 60 seconds and attaches `skyline_cc` again. Fresh installs use `cruise_pacing_gain = 1.10`. Upgrades keep your tuning by default. Use `--reset-tuning` to back up a changed configuration and apply the target version’s 17 tuning defaults.
 
 **Day to day:**
 

@@ -78,10 +78,11 @@ sudo ./install.sh --check      # 只做預檢，不更動系統
 sudo ./install.sh              # 安裝正式版（本機無法執行時才從原始碼建置）
 sudo ./install.sh --source     # 用目前的原始碼建置
 sudo ./install.sh --release v0.6.2   # 安裝指定的正式版，裝不了就中止
+sudo ./install.sh --reset-tuning     # 安裝或升級時，套用目標版本的 17 項預設參數
 sudo ./install.sh --uninstall --restore-pre-install   # 解除安裝，並還原安裝前的壅塞控制與 qdisc
 ```
 
-升級只要再跑一次安裝腳本：它會先讓現有連線排空（最多等 60 秒），再重新掛載 `skyline_cc`。 全新安裝時，巡航傳送增益預設為 `cruise_pacing_gain = 1.10`。升級會保留設定檔中的原值。
+升級只要再跑一次安裝腳本：它會先讓現有連線排空（最多等 60 秒），再重新掛載 `skyline_cc`。 全新安裝時，巡航傳送增益預設為 `cruise_pacing_gain = 1.10`。升級時預設保留原有參數。加上 `--reset-tuning` 可套用目標版本的 17 項預設參數，設定有變更時會先備份。
 
 **日常操作：**
 

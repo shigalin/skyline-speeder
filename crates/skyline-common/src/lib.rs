@@ -2125,6 +2125,50 @@ mod tests {
     }
 
     #[test]
+    fn installer_reset_changes_only_module_tuning() {
+        // Exercise the installer helper without running a privileged install.
+        // Give every tunable a different value so a missing key cannot pass.
+        let template = "../../config/speeder-guest.toml";
+        let target = SkylineConfig::load(template).unwrap();
+        let tuning = ModuleTuningConfig::from_config(&target);
+        let mut host = SkylineConfig::load("../../config/speeder.toml").unwrap();
+        host.fallback_cc = "reno".into();
+        host.runtime.tc_interface = Some("eth9".into());
+        host.redundancy.enabled = false;
+        let mut custom = toml::Table::try_from(&tuning).unwrap();
+        for (_, value) in &mut custom {
+            match value {
+                toml::Value::Boolean(b) => *b = !*b,
+                toml::Value::Integer(n) => *n += 1,
+                toml::Value::Float(n) => *n += 0.01,
+                _ => panic!("unexpected tuning field"),
+            }
+        }
+        let custom: ModuleTuningConfig = custom.try_into().unwrap();
+        custom.apply_to(&mut host);
+        let input = toml::to_string(&host).unwrap();
+        let installer = include_str!("../../../install.sh");
+        let start = installer.find("reset_tuning() {").unwrap();
+        let end = start + installer[start..].find("\n}").unwrap() + 2;
+        let script = format!(
+            "{}\nreset_tuning \"$1\" - <<<\"$2\"",
+            &installer[start..end]
+        );
+        let result = std::process::Command::new("bash")
+            .args(["-euc", &script, "test", template, &input])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let actual =
+            SkylineConfig::from_toml(std::str::from_utf8(&result.stdout).unwrap()).unwrap();
+        tuning.apply_to(&mut host);
+        assert_eq!(
+            toml::Value::try_from(&actual).unwrap(),
+            toml::Value::try_from(&host).unwrap()
+        );
+    }
+
+    #[test]
     fn prr_pacing_applies_to_a_zero_modules_baseline_by_default() {
         // b2-skyline-base's whole reason to exist is enabled_modules=[] --
         // PRR must still apply there by default (see FeatureMask::PRR's

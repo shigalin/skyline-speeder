@@ -78,10 +78,11 @@ sudo ./install.sh --check      # vérifications préalables uniquement, aucune m
 sudo ./install.sh              # la version publiée (compilée sur place seulement si elle ne peut pas tourner)
 sudo ./install.sh --source     # compiler cette arborescence depuis les sources
 sudo ./install.sh --release v0.6.2   # exactement cette version publiée, sinon abandon
+sudo ./install.sh --reset-tuning     # installer ou mettre à niveau avec les 17 valeurs par défaut de la version cible
 sudo ./install.sh --uninstall --restore-pre-install   # désinstaller et restaurer le contrôle de congestion et la qdisc d'avant l'installation
 ```
 
-Pour mettre à jour, relancez l'installateur : il draine les flux en cours pendant 60 secondes au maximum, puis rattache `skyline_cc`. Une nouvelle installation utilise `cruise_pacing_gain = 1.10`. Une mise à niveau conserve la valeur du fichier de configuration.
+Pour mettre à jour, relancez l'installateur : il draine les flux en cours pendant 60 secondes au maximum, puis rattache `skyline_cc`. Une nouvelle installation utilise `cruise_pacing_gain = 1.10`. La mise à niveau conserve vos réglages par défaut. Avec `--reset-tuning`, l’installateur sauvegarde le fichier avant toute modification des 17 réglages et applique les valeurs par défaut de la version cible.
 
 **Au quotidien :**
 

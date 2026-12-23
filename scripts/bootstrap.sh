@@ -45,6 +45,8 @@
 #   ... | sudo bash -s -- --source      # build from source on this host instead
 #   ... | sudo bash -s -- --release v0.4.0
 #                                       # install that release, not the latest
+#   ... | sudo bash -s -- --reset-tuning # apply the target's 17 tuning defaults
+#                                       # on install or upgrade
 #   ... | sudo bash -s -- --check       # preflight only: installs only what the
 #                                       #   download needs, places no tree
 #   ... | sudo bash -s -- --no-enable   # install without attaching skyline_cc
@@ -468,7 +470,17 @@ main() {
     # Anywhere in the forwarded arguments, not just first: --uninstall now takes
     # a companion flag, and `--restore-pre-install --uninstall` means the same
     # thing to install.sh as the other order.
-    case " $* " in *" --uninstall "*) UNINSTALLING=1 ;; *) UNINSTALLING=0 ;; esac
+    UNINSTALLING=0 RESET_TUNING=0 CHECKING=0
+    for arg in "$@"; do
+        case "$arg" in
+            --uninstall) UNINSTALLING=1 ;;
+            --reset-tuning) RESET_TUNING=1 ;;
+            --check) CHECKING=1 ;;
+        esac
+    done
+    if [ "$RESET_TUNING" -eq 1 ] && [ "$UNINSTALLING" -eq 1 ]; then
+        die "--reset-tuning cannot be combined with --uninstall"
+    fi
     if [ "$UNINSTALLING" -eq 1 ] && [ -x "$SRC_DIR/install.sh" ]; then
         info "using existing tree at $SRC_DIR"
         exec "$SRC_DIR/install.sh" "$@"
@@ -499,7 +511,6 @@ main() {
 
     # From here on a failure is this script's own, and worth a report --
     # but not in a preflight, which exists to say what a host lacks.
-    case " $* " in *" --check "*) CHECKING=1 ;; *) CHECKING=0 ;; esac
     [ "$CHECKING" -eq 1 ] || FB_ARMED=1
 
     # Removed by fb_on_exit, after any question about a failure.
@@ -646,6 +657,11 @@ main() {
     UNPACKED="$(find "$TMP" -mindepth 1 -maxdepth 1 -type d | head -1)"
     if [ -z "$UNPACKED" ] || [ ! -x "$UNPACKED/install.sh" ]; then
         die "unexpected tarball layout: no executable install.sh at the top level"
+    fi
+    # An older signed tree may predate this option. Fail before moving the
+    # installed source tree aside, and never switch to an unsigned ref.
+    if [ "$RESET_TUNING" -eq 1 ] && ! grep -q -e '--reset-tuning' "$UNPACKED/install.sh"; then
+        refuse "the installer at $REF does not support --reset-tuning. Use an installer that supports it."
     fi
 
     # A preflight changes nothing, and an uninstall has nothing to keep a tree

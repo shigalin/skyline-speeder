@@ -49,6 +49,7 @@ sv armed      # whether the guard is armed
 # With a source tree (repository root)
 ./install.sh                  # default: install the latest published prebuilt artifact; build from source automatically when this host cannot run it (section 2.1)
 ./install.sh --source         # build from this source tree on this host
+./install.sh --reset-tuning   # install or upgrade with the target version’s 17 tuning defaults
 
 # Without a source tree: Debian/Ubuntu, Fedora and the RHEL family (without curl, first apt-get/dnf install -y curl)
 curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | bash
@@ -236,6 +237,7 @@ the same configuration template.
 | `--source` | Builds from this source tree unconditionally |
 | `--prebuilt` | Installs only the published artifact: when this host cannot run it, aborts before the first step with `error --prebuilt/--release cannot install here: <reason>` and does not switch to a build |
 | `--release <tag>` | Like `--prebuilt`, pinned to that version (also the way to go back to an older version, section 10.3) |
+| `--reset-tuning` | Use the target template’s 17 module tuning defaults, including on upgrades. Back up the old file before changing it. Works with `--source`, `--prebuilt`, `--release` and `--no-enable`. With `--check` only preview the action. Incompatible with `--uninstall` (section 10.1) |
 | `--check` | Only runs the prerequisite checks and changes nothing: reports which path would be taken (`would install the published release` / `would build from source: <reason>`), whether the packages can be installed, the current congestion control and qdiscs (including the NICs the guard would maintain), the relevant settings systemd-sysctl will write at boot, the settings in `/etc/sysctl.conf` that only `sysctl -p`/`sysctl --system` apply, and the `fallback_cc` the configuration would get (a new one, or an existing one whose value is still the installer's own choice). A source-tree check previews round-count changes (section 10). A prebuilt check reports possible conversions because it does not download the target template. With `SKYLINE_ARTIFACT_URL` set, it reports that it would install that |
 | `--no-enable` | Installs or upgrades and starts the daemon, but does not newly attach `skyline_cc`: it does not enable `skyline-speeder-enable.service`, and does not disable it if it was already enabled; if `skyline_cc` was attached with a bare `ssctl enable` before the upgrade, it runs `ssctl enable` once more after the restart (still a manual attach, not attached automatically at boot). At the end it reports the actual attach state from the new daemon's `enabled` and the current default congestion control, and gives the command to attach |
 | `--verbose` | Draws no progress bar; the output of every subcommand also goes to the screen; the environment variable `SKYLINE_VERBOSE=1` does the same |
@@ -313,8 +315,8 @@ reach the default install only with the next release.
 | Installing packages | See the package lists and planning rules below |
 | Downloading the release artifact | Prebuilt path: fetches the artifact, checks the sha256 and the `MANIFEST` |
 | Preparing the Rust toolchain / Building the BPF objects / Building the Rust control plane | Source-build path: rustup (version pinned by `rust-toolchain.toml`: 1.82 from 0.6.0 on, 1.75 before; a distribution's `cargo` first on `PATH` ignores that file, so one older than `rust-version` in `Cargo.toml` is refused here with what to do), `make bpf`, `cargo build --release` |
-| Running the kernel verifier | Before any file is replaced, runs `--validate-only --verify-bpf` (section 4) with the **new** daemon and the new objects: with the proposed configuration, including any round-count conversion (section 10), and `bpf_dir` pointing at the new objects; the daemon is first placed at `/usr/local/sbin/.skyline-speederd.new` (`/tmp` may be noexec). A failure aborts the install, leaving the installed files and the running daemon untouched |
-| Installing files | Creates a missing configuration from the verified template, with `[guard] tcp_wmem_max = 67108864` (64 MiB) in place of the test bed's `0`. A verified round-count conversion replaces the existing file by rename in the same directory, preserving owner and mode. The prebuilt path copies the files from the artifact directly (the daemon is the very file the verifier ran, renamed into place). The source-build path runs `infra/install-guest.sh`. The file list is in section 2.5 |
+| Running the kernel verifier | Before any file is replaced, runs `--validate-only --verify-bpf` (section 4) with the **new** daemon and the new objects: with the proposed configuration, including any tuning reset or round-count conversion (section 10), and `bpf_dir` pointing at the new objects; the daemon is first placed at `/usr/local/sbin/.skyline-speederd.new` (`/tmp` may be noexec). A failure aborts the install, leaving the installed files and the running daemon untouched |
+| Installing files | Creates a missing configuration from the verified template, with `[guard] tcp_wmem_max = 67108864` (64 MiB) in place of the test bed's `0`. A verified tuning reset or round-count conversion replaces the existing file by rename in the same directory, preserving owner and mode. The prebuilt path copies the files from the artifact directly (the daemon is the very file the verifier ran, renamed into place). The source-build path runs `infra/install-guest.sh`. The file list is in section 2.5 |
 | Configuring speeder.toml | Rewrites the egress NIC and `fallback_cc` while they still hold what the installer put there (see below). Only the form of the `tc_interface` name is validated, and the installer chooses an existing interface and an algorithm this kernel has |
 | Starting skyline-speederd | On an upgrade it is `Draining live flows (up to 60 s), restarting skyline-speederd` (section 10) |
 | Attaching skyline_cc | `systemctl enable --now skyline-speeder-enable.service` (skipped with `--no-enable`) |
@@ -411,7 +413,8 @@ values of a few common parameters and where to tune them, and how many packages 
 | `/opt/skyline-speeder/bpf/*.bpf.o` | The three BPF objects |
 | `/opt/skyline-speeder/infra/*.sh` | `boot-enable.sh`/`boot-disable.sh`, which the enable unit calls, `run-in-skyline-cgroup.sh` from section 7, and `apply-guest-profile.sh`, `collect-guest-metrics.sh`, `snapshot-skyline-events.sh` |
 | `/etc/systemd/system/skyline-speederd.service`, `skyline-speeder-enable.service` | The two systemd units; on OpenRC hosts, `/etc/init.d/skyline-speederd` and `/etc/init.d/skyline-speeder-enable` (section 12) |
-| `/etc/skyline-speeder/speeder.toml` | The configuration; created from the template only when it does not exist, never overwritten by later installs and upgrades, which change in it only a placeholder `tc_interface`, their own choice of `fallback_cc` (section 2.4) and template round counts when crossing ABI 9 (section 10) |
+| `/etc/skyline-speeder/speeder.toml` | Created from the template on a fresh install. Later runs keep the file except for the placeholder `tc_interface`, the installer’s own `fallback_cc` (section 2.4), template round counts across ABI 9 and an explicit `--reset-tuning` (section 10.1) |
+| `speeder.toml.bak.XXXXXX` | Private backup next to the actual configuration file when `--reset-tuning` changes it. The suffix is unique per backup |
 | `/etc/skyline-speeder/installer-fallback-cc` | The `fallback_cc` the installer last chose for `speeder.toml`, one name: while the configuration still holds it, every run chooses again from the boot configuration (section 2.4) |
 | `/etc/skyline-speeder/installer-rounds` | Records the round duration and the pair managed by the installer, or `custom` for operator settings. Used in both directions across ABI 9 (section 10) |
 | `/etc/skyline-speeder/pre-install-state` | The pre-install snapshot: `PRE_INSTALL_CC`, `PRE_INSTALL_QDISC`, and `PRE_INSTALL_QDISC_DEV`/`PRE_INSTALL_ROOT_QDISC` (two space-separated lists, of NICs and of root-qdisc summaries, matching one to one; empty when the NIC is not known). Written once per installation: an upgrade keeps it, a reinstall after `--uninstall` replaces it (section 2.4); a snapshot written by 0.2.0 lacks the last two keys, which an upgrade adds |
@@ -908,13 +911,37 @@ restarting `skyline-speederd`.
 
 ### 10.1 Hosts installed with the one-line install
 
+To install or upgrade and **persist the target version’s tuning defaults**, run one of these commands:
+
+```bash
+# From a checkout containing the option
+sudo ./install.sh --reset-tuning
+
+# Once the signed installer in the latest release supports the option
+curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --reset-tuning
+```
+
+The prebuilt path reads the selected artifact’s `config/speeder.toml`, including with `--release <tag>`.
+The source path reads `config/speeder-guest.toml`. A fresh install already uses those defaults.
+On upgrade this resets all 17 fields controlled by `ssctl set-module-config`, including the two pacing
+switches and the two round counts. For example, installing the current template changes a saved
+`cruise_pacing_gain = 1.25` to `1.10`. The reset leaves the enabled modules, guard, RACK/RTO, DSCP,
+redundancy and runtime paths alone. The usual interface and fallback rules still apply (section 2.4).
+
+The installer verifies the candidate before changing the file. If tuning changes, it saves the old file
+next to the resolved configuration path and reports the backup path in the summary. Use separate TOML
+tables and single-line tuning assignments. The reset refuses ambiguous input such as multiline strings,
+inline tuning tables or a target template missing any of the 17 fields. A prebuilt `--check` reports
+the planned reset without downloading the artifact. Neither check mode writes a backup.
+
 Just run the installer again, with `--source`/`--no-enable` again if they were used originally (rerunning
 without `--source` on a host built from source switches it to the published artifact). On a host installed
 through the bootstrap script, rerun the same one-line command. What the installer does:
 
-1. The new daemon and objects first pass the kernel verifier (with the installed configuration and `bpf_dir`
-   pointing at the new objects); only then are the installed binaries, objects, scripts and units replaced, and
-   only then is the running daemon touched; if verification fails, nothing is replaced (section 10.3);
+1. The new daemon validates the proposed configuration, including any tuning reset or round-count conversion,
+   with `bpf_dir` pointing at the new objects. All three objects must pass the kernel verifier before the
+   installer replaces files or restarts the running daemon. If verification fails, nothing is replaced
+   (section 10.3).
 2. When `skyline-speederd.service` is active, it runs `systemctl restart skyline-speederd.service`. When the
    enable unit is active, it restarts along with it: its ExecStop (`boot-disable.sh`) runs `ssctl drain` —
    first disarming the guard and writing `fallback_cc` back, then waiting up to 60 seconds for existing
@@ -931,7 +958,7 @@ through the bootstrap script, rerun the same one-line command. What the installe
 
 After the upgrade:
 
-- An existing `/etc/skyline-speeder/speeder.toml` is not overwritten; new configuration sections it lacks take
+- By default, upgrades keep settings in `/etc/skyline-speeder/speeder.toml`. New sections it lacks take
   effect with their defaults. When upgrading to 0.5.0 or later, if the file has keys the new daemon does not
   know (in the wrong section, misspelled), the installer stops at the verifier step with an error listing those
   keys, leaving the installed files and the old daemon untouched (section 10.3): fix the file as the error says
@@ -943,7 +970,8 @@ After the upgrade:
   converts the shipped `[adaptive_cwnd]` pairs (`bw_window_rtts` / `startup_plateau_rtts`) from `6/5` to
   `12/10` and from `10/3` to `20/6`. It reverses these conversions when going back across ABI 9.
   Without a record, the installer recognizes the pairs by value. After that it converts only its recorded
-  pair when the round duration changes. It leaves custom counts alone. When moving to one RTT per round,
+  pair when the round duration changes. Custom counts are preserved unless `--reset-tuning` selects the
+  target template’s counts explicitly. When moving to one RTT per round,
   double custom counts to preserve their duration, up to 20 for `bw_window_rtts`.
   The installer recognizes decimal assignments in a separate table, including quoted names and spaces
   inside the table header. If it cannot identify both values safely, it warns and leaves the migration

@@ -24,6 +24,8 @@
 #   sudo ./install.sh --prebuilt       # the published release, never a build: fails
 #                                      # on a host that cannot run it
 #   sudo ./install.sh --release <tag>  # --prebuilt, pinned to that release
+#   sudo ./install.sh --reset-tuning   # install or upgrade with the target version's
+#                                      # 17 tuning defaults, backing up changed config
 #   sudo ./install.sh --check          # preflight only, change nothing
 #   sudo ./install.sh --no-enable      # install, but attach nothing that was not attached
 #   sudo ./install.sh --verbose        # show every command's output (or SKYLINE_VERBOSE=1)
@@ -117,6 +119,9 @@ fi
 KVER="$(uname -r)"
 MODE=install
 ENABLE=1
+RESET_TUNING=0
+UNINSTALLING=0
+TUNING_BACKUP=
 SOURCE=auto           # auto | build | prebuilt; auto is resolved below
 RELEASE_TAG=          # empty means "latest"
 RESTORE=bbr-fq        # bbr-fq | pre-install: what --uninstall leaves behind
@@ -244,7 +249,7 @@ STEP_NO=0 STEP_TOTAL=0 STEP_NAME= STEP_T0=0 STEP_OPEN=0 STEP_RAN=0 STEP_LOG_LINE
 SPIN_I=0 COLS=80 BG_PID= WORK= FAILED=0 FAIL_MESSAGE= INTERRUPTED=0 APT_SIM=
 # The new daemon, put beside the installed one to be verified before it
 # replaces it; see "Running the kernel verifier". on_exit removes what is left.
-STAGED_DAEMON= STAGED_CFG=
+STAGED_DAEMON= STAGED_CFG= STAGED_BACKUP=
 
 # Skyline Speeder has no revenue of its own. Every run of this script, and
 # every ssctl command, names who funds it -- once on the way in and once on
@@ -759,6 +764,7 @@ on_exit() {
     [ -z "$APT_SIM" ] || rm -f "$APT_SIM"
     [ -z "$STAGED_DAEMON" ] || rm -f "$STAGED_DAEMON"
     [ -z "$STAGED_CFG" ] || rm -f "$STAGED_CFG"
+    [ -z "$STAGED_BACKUP" ] || rm -f "$STAGED_BACKUP"
     # Last: the cleanup above is done whatever the answer, and a Ctrl-C at the
     # question (on_interrupt) skips nothing.
     [ "$FAILED" -eq 0 ] || feedback_offer
@@ -1467,7 +1473,7 @@ round_plan() {
         6/5|10/3) target=two ;;
         *) warn "unknown template round counts $shipped; skipping migration"; return 0 ;;
     esac
-    if [ ! -e "$file" ]; then
+    if [ "$RESET_TUNING" -eq 1 ] || [ ! -e "$file" ]; then
         ROUND_RECORD=$target:$shipped
         return 0
     fi
@@ -1506,20 +1512,103 @@ round_plan() {
     fi
 }
 
+# Copy only the fields in ModuleTuningConfig. Read their values from the
+# selected artifact (or source template), never from the installed ssctl.
+# Keep the rest of the file, including comments and optional host settings.
+# A prebuilt install cannot assume Python or a TOML editor is present.
+reset_tuning() {
+    awk '
+        function tunable(key) {
+            return key ~ /^(prr_pacing_enabled|auto_pacing_enabled|max_pacing_mbps|max_cwnd_packets|max_queue_delay_ms|max_queue_delay_ratio|initial_cwnd_packets|min_cwnd_packets)$/ ||
+                   key ~ /^adaptive_cwnd\.(min_rtt_window_s|bw_window_rtts|startup_plateau_rtts|startup_growth_ratio|startup_gain|cruise_inflight_gain|cruise_pacing_gain|guardrail_gain)$/ ||
+                   key == "loss_classifier.loss_inflation_max_ratio"
+        }
+        FNR == 1 { section = "" }
+        installed { lines[++n] = $0 }
+        /^[[:space:]]*#/ { next }
+        /"""|\047\047\047/ { bad = 1; exit }
+        /^[[:space:]]*\[/ {
+            section = $0
+            sub(/#.*/, "", section)
+            gsub(/[][[:space:]"\047]/, "", section)
+            section = section "."
+            if (installed) header[section] = n
+            next
+        }
+        /=/ {
+            eq = index($0, "=")
+            key = substr($0, 1, eq - 1)
+            gsub(/[[:space:]"\047]/, "", key)
+            key = section key
+            if (key == "adaptive_cwnd" || key == "loss_classifier") { bad = 1; exit }
+            if (!tunable(key)) next
+            rhs = substr($0, eq + 1)
+            if (rhs !~ /^[[:space:]]*[[:alnum:]_+.-]+[[:space:]]*(#.*)?$/) { bad = 1; exit }
+            match(rhs, /[[:alnum:]_+.-]+/)
+            if (!installed) {
+                if (key in defaults) { bad = 1; exit }
+                defaults[key] = substr(rhs, RSTART, RLENGTH)
+                keys[++count] = key
+            } else {
+                if (!(key in defaults) || seen[key]++) { bad = 1; exit }
+                lines[n] = substr($0, 1, eq+RSTART-1) defaults[key] substr(rhs, RSTART+RLENGTH)
+            }
+        }
+        END {
+            if (bad || count != 17 || !n) exit 1
+            # Older configurations may omit fields that used to be optional.
+            for (i = 1; i <= count; i++) {
+                key = keys[i]
+                if (seen[key]) continue
+                pos = 0
+                name = key
+                if (index(key, ".")) {
+                    prefix = substr(key, 1, index(key, "."))
+                    if (prefix in header) {
+                        pos = header[prefix]
+                        name = substr(key, length(prefix)+1)
+                    }
+                }
+                extra[pos] = extra[pos] name " = " defaults[key] "\n"
+            }
+            printf "%s", extra[0]
+            for (i = 1; i <= n; i++) printf "%s\n%s", lines[i], extra[i]
+        }' "$1" installed=1 "$2"
+}
+
 # Stage on the destination filesystem. A failed write must leave the active
 # file intact. Resolve a symlink so the rename preserves the link itself.
-install_round_counts() {
-    local dest original current
+install_verified_config() {
+    local dest original current proposed
     dest=$(readlink -f "$CFG") || die "cannot resolve $CFG"
-    STAGED_CFG=$(mktemp "$dest.XXXXXX") || die "cannot stage $CFG"
-    cp -p "$dest" "$STAGED_CFG" && cat "$VERIFY_FROM" >"$STAGED_CFG" \
-        || die "cannot stage the verified round counts for $CFG"
     original=$(sha256sum <"$WORK/original.toml") || die "cannot read saved configuration"
+    proposed=$(sha256sum <"$VERIFY_FROM") || die "cannot read verified configuration"
+    if [ "$original" != "$proposed" ]; then
+        STAGED_CFG=$(mktemp "$dest.XXXXXX") || die "cannot stage $CFG"
+        cp -p "$dest" "$STAGED_CFG" && cat "$VERIFY_FROM" >"$STAGED_CFG" \
+            || die "cannot stage the verified configuration for $CFG"
+        if [ "$RESET_TUNING" -eq 1 ]; then
+            STAGED_BACKUP=$(mktemp "$dest.bak.XXXXXX") || die "cannot back up $CFG"
+            cat "$WORK/original.toml" >"$STAGED_BACKUP" || die "cannot back up $CFG"
+        fi
+    fi
+    # Check after both writes so an edit during the backup also stops the rename.
     current=$(sha256sum <"$dest") || die "cannot read $CFG"
-    [ "$original" = "$current" ] || die "$CFG changed during verification; retry the install"
+    [ "$original" = "$current" ] && [ "$(readlink -f "$CFG")" = "$dest" ] \
+        || die "$CFG changed during verification; retry the install"
+    if [ "$original" = "$proposed" ]; then
+        ok "tuning in $CFG already matches the target version"
+        return 0
+    fi
+    TUNING_BACKUP=$STAGED_BACKUP STAGED_BACKUP=
     mv -f "$STAGED_CFG" "$dest" || die "cannot replace $CFG"
     STAGED_CFG=
-    ok "bw_window_rtts / startup_plateau_rtts changed from $ROUND_NOW to $ROUND_NEW"
+    if [ "$RESET_TUNING" -eq 1 ]; then
+        ok "previous configuration saved to $TUNING_BACKUP"
+        ok "applied the target version's tuning defaults to $CFG"
+    else
+        ok "bw_window_rtts / startup_plateau_rtts changed from $ROUND_NOW to $ROUND_NEW"
+    fi
 }
 
 # install_in_place: whether anything of INSTALL_PATHS is there -- units,
@@ -2598,8 +2687,9 @@ fi
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --check) MODE=check; shift ;;
+        --reset-tuning) RESET_TUNING=1; shift ;;
         --no-enable) ENABLE=0; shift ;;
-        --uninstall) MODE=uninstall; shift ;;
+        --uninstall) MODE=uninstall; UNINSTALLING=1; shift ;;
         --restore-pre-install) RESTORE=pre-install; shift ;;
         --source) SOURCE=build; shift ;;
         --prebuilt) SOURCE=prebuilt; shift ;;
@@ -2619,6 +2709,10 @@ while [ "$#" -gt 0 ]; do
         *) die "unknown argument: $1 (see --help)" ;;
     esac
 done
+
+if [ "$RESET_TUNING" -eq 1 ] && [ "$UNINSTALLING" -eq 1 ]; then
+    die "--reset-tuning cannot be combined with --uninstall"
+fi
 
 # Both go into the release API's URL, and curl resolves a ../ in it: a tag of
 # ../../../<owner>/<name>/releases/latest fetched another repository's release.
@@ -3052,10 +3146,9 @@ log "before: tcp_congestion_control=$BEFORE_CC default_qdisc=$BEFORE_DQ egress: 
 [ -z "$BOOT_SETTINGS" ] || log "set at boot (key|value|file):" "$BOOT_SETTINGS"
 [ -z "$CONF_SETTINGS" ] || log "set in /etc/sysctl.conf, not read at boot (key|value|file):" "$CONF_SETTINGS"
 # Whether this run writes speeder.toml from the template, which section 8 then
-# adapts to the host. An existing one belongs to its operator -- also when an
-# earlier run left it behind by failing: section 8 rewrites in it only what the
-# installer itself put there, the placeholder tc_interface and its own choice
-# of fallback_cc.
+# adapts to the host. Existing tuning is kept unless the operator requests
+# --reset-tuning or the round duration changes. Section 8 handles the interface
+# placeholder and the installer's own choice of fallback_cc independently.
 CFG_FRESH=1
 [ ! -e "$CFG" ] || CFG_FRESH=0
 # Whether $STATE describes an installation that is gone: --uninstall removes
@@ -3456,7 +3549,16 @@ if [ "$MODE" = check ]; then
     if [ "$STATE_SPENT" -eq 1 ]; then
         info "$STATE describes an installation that was removed: an install would replace it with what this host runs now"
     fi
-    if [ "$SOURCE" = build ] && [ -n "$REPO_ROOT" ]; then
+    if [ "$RESET_TUNING" -eq 1 ]; then
+        if [ "$SOURCE" = build ] && [ -n "$REPO_ROOT" ]; then
+            TEMPLATE=$REPO_ROOT/config/speeder-guest.toml
+            PREVIEW_CFG=$TEMPLATE
+            [ ! -e "$CFG" ] || PREVIEW_CFG=$CFG
+            reset_tuning "$TEMPLATE" "$PREVIEW_CFG" >/dev/null \
+                || die "cannot safely reset tuning in $CFG from the source template"
+        fi
+        info "would use the target version's 17 tuning defaults and back up $CFG if changed"
+    elif [ "$SOURCE" = build ] && [ -n "$REPO_ROOT" ]; then
         round_plan "$REPO_ROOT/config/speeder-guest.toml" "$CFG"
     elif [ -e "$CFG" ]; then
         info "bw_window_rtts / startup_plateau_rtts in $CFG may change when the target template is available (6/5 <-> 12/10, 10/3 <-> 20/6)"
@@ -3937,7 +4039,7 @@ fi
 # be, a refused upgrade left the old daemon running beside them -- and that
 # daemon loads skyline_cc.bpf.o from disk again at the first enable after a
 # drain: a half-new pair, which after an ABI change stalls every new
-# connection without an error. Verify the proposed round counts against the
+# connection without an error. Verify the proposed configuration against the
 # target daemon, with bpf_dir pointed at its objects, before installing either.
 step "Running the kernel verifier"
 # Beside the binary it replaces rather than in $WORK, which may be on a noexec
@@ -3949,13 +4051,23 @@ VERIFY_FROM=$CFG
 if [ -e "$CFG" ]; then
     cp "$CFG" "$WORK/original.toml"
     round_plan "$TEMPLATE" "$WORK/original.toml"
-    if [ -n "$ROUND_NEW" ]; then
+    if [ "$RESET_TUNING" -eq 1 ]; then
+        VERIFY_FROM=$WORK/tuning.toml
+        reset_tuning "$TEMPLATE" "$WORK/original.toml" >"$VERIFY_FROM" \
+            || die "cannot safely reset tuning in $CFG from the selected template; use separate tables and single-line settings"
+    elif [ -n "$ROUND_NEW" ]; then
         VERIFY_FROM=$WORK/rounds.toml
         round_counts "$WORK/original.toml" "$ROUND_NEW" >"$VERIFY_FROM" \
             || die "cannot prepare the round counts for $CFG"
     fi
 elif [ "$CFG_FRESH" -eq 1 ]; then
     round_plan "$TEMPLATE" "$CFG"
+    # A fresh install already uses the template. With an explicit reset,
+    # require the same complete set of defaults as on an upgrade.
+    if [ "$RESET_TUNING" -eq 1 ]; then
+        reset_tuning "$TEMPLATE" "$TEMPLATE" >/dev/null \
+            || die "cannot read all 17 tuning defaults from the selected template"
+    fi
     # Both paths share the test bed's template. Replace its send-buffer
     # opt-out and the comment above it before validation. Older artifacts
     # without the key must stay readable by their own daemon.
@@ -3992,12 +4104,14 @@ ok "all BPF objects passed the kernel verifier"
 step "Installing files"
 # Create the verified configuration before either path installs services.
 # install-guest.sh leaves an existing file alone, even on a retry.
-if [ -n "$ROUND_NEW" ]; then
-    install_round_counts
-elif [ "$VERIFY_FROM" != "$CFG" ]; then
-    [ ! -e "$CFG" ] || die "$CFG appeared during verification; retry the install"
-    install -d /etc/skyline-speeder
-    install -m 0644 "$VERIFY_FROM" "$CFG"
+if [ "$VERIFY_FROM" != "$CFG" ]; then
+    if [ -e "$WORK/original.toml" ]; then
+        install_verified_config
+    else
+        [ ! -e "$CFG" ] || die "$CFG appeared during verification; retry the install"
+        install -d /etc/skyline-speeder
+        install -m 0644 "$VERIFY_FROM" "$CFG"
+    fi
 fi
 if [ -n "$ROUND_RECORD" ]; then
     if STAGED_CFG=$(mktemp "$ROUNDS_REC.XXXXXX") && printf '%s\n' "$ROUND_RECORD" >"$STAGED_CFG" \
@@ -4344,6 +4458,7 @@ if [ "$ENABLE" -eq 0 ]; then
     [ -z "$PROVENANCE" ] || row "artifact" "$PROVENANCE"
     row "congestion control" "$NOW_CC (host default)"
     row "install log" "$LOG"
+    [ -z "$TUNING_BACKUP" ] || row "config backup" "$TUNING_BACKUP"
     printf '\n' >&3
     if [ -z "$STATUS_JSON" ]; then
         printf '     Check: %sssctl status; %s\n' "$SUDO" "$LOGS_CMD" >&3
@@ -4522,6 +4637,7 @@ for text in "${QDISC_ROWS[@]:1}"; do row "" "$text"; done
 [ "$UPGRADE" -eq 0 ] || row "restarted" "$RESTART_ROW"
 [ -z "$PROVENANCE" ] || row "artifact" "$PROVENANCE"
 row "install log" "$LOG"
+[ -z "$TUNING_BACKUP" ] || row "config backup" "$TUNING_BACKUP"
 
 # Files that set something else. Only the qdisc ones the daemon actually
 # overrides are worth a word; a default_qdisc file is not fighting anyone
