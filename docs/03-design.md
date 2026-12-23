@@ -88,7 +88,7 @@ The fields fall into six categories:
 | Category | Representative fields | Consumers |
 |---|---|---|
 | Congestion/bandwidth estimates | `min_rtt_us`/`min_srtt_us`/`bw_bps`/`bw_samples[20]`/`next_round_delivered` | The underlying estimators shared by all modules |
-| State machine state | `mode` (STARTUP/CRUISE), `plateau_rounds`, `queue_clamped`, `drain_cwnd` | M2 |
+| State machine state | `mode` (STARTUP/CRUISE), `plateau_rounds`, `queue_clamped`, `drain_cwnd`, `rebase_rounds`, `rebase_cwnd` | M2 |
 | Loss-rate signal | `loss_rate_ppm`, `last_lost`, `last_loss_rate_delivered` | Consumed by M3; the computation itself is independent of `feature_mask` |
 | CUBIC growth core state (M2-off path only) | `w_max`, `epoch_start_ns`, `epoch_k_ms`, `tcp_cwnd`, `ack_cnt` | The framework layer's CUBIC growth core + the window cut when M2 is off |
 | PRR state (M2-off path only) | `prior_cwnd`, `prr_delivered`, `recovery_active` (the amount already sent is read from the kernel's `tp->prr_out`) | The framework layer's PRR implementation; bypassed entirely when M2 is on |
@@ -320,7 +320,8 @@ guardrail replaces only the mode gain. The clamped target is `BDP × guardrail_g
 (section 7). Since BDP uses base RTT, this window can limit delivery below the pacing rate when RTT rises.
 A `guardrail_gain` in `(0.0, 1.0)` is a real active slowdown (pacing drops to that fraction of
 the measured bandwidth); `0.0` means only cancelling the speed-up without actively slowing down (the gain returns to a
-neutral 1.0). The first round with neither signal restores the original gain and clears any extra window limit.
+neutral 1.0). The first round with neither signal restores the pacing gain and clears the drain ceiling.
+If the base RTT rose during a slowdown, the separate window growth limits below can still apply.
 
 Guardrail threshold = `max(max_queue_delay_ms, base RTT × max_queue_delay_ratio)`, so the threshold loosens
 automatically on high-RTT links (the same queueing delay is a smaller fraction of the base RTT); with
@@ -355,20 +356,28 @@ its RTT stays high. A fixed ceiling then limits both the amount sent and what th
 Only a flow holding the extra ceiling runs this check.
 
 - After two measured rounds at the saved ceiling, allow up to
-  `max(floor(drain_cwnd / 32), floor(drain_cwnd / 50) + 1)` additional packets for two measured rounds.
+  `max(floor(drain_cwnd / 32), floor(drain_cwnd / 50) + 1)` additional packets for up to three measured rounds.
   The second term is the smallest whole-packet increase strictly above 2%. It changes only ceilings of
   50–63 packets, which now try two extra packets. Keep the ordinary clamped target, configured window limits
   and pacing gain in force. Skip the increase if the ceiling is below 32 packets or below the configured floor.
-- Compare the second enlarged round's peak with the last capped round's peak, skipping the first enlarged
-  round because it includes the preceding flight. If the actual window grew and delivery increased by more
-  than 2%, remove the extra ceiling. The normal guardrail can still limit sending, and a later capacity drop
-  can start a new trial.
-- Otherwise restore the saved ceiling for a settling round before repeating the check. A fresh CE mark
-  during the check suppresses the increase. Severe delay during the check returns the window to the saved
-  ceiling and rechecks severity before releasing a failed drain trial.
+- Use the higher peak of the two capped rounds as the reference. Reject the attempt if either sample is
+  missing or the peaks differ by more than 4% of the higher one. Skip the first enlarged round because its
+  samples can include the preceding flight.
+- The second enlarged round must beat that reference by more than 2%. If it does, keep the same enlarged
+  ceiling for one more round to confirm the gain against the same pair of samples. Both rounds must also
+  have a window above the saved ceiling and deliver more segments than that ceiling, measured by the change
+  in `tp->delivered`. This guards against a shorter sampling interval alone raising the delivery-rate peak.
+  Success removes only the additional ceiling. The normal guardrail can still limit sending.
+- A failed comparison restores the saved ceiling for a settling round. A fresh CE mark suppresses the
+  increase. If delay becomes severe during a recovery check, restore the saved ceiling. Starting with the
+  next round, abandon the ceiling under severe delay only if the latest four measured peaks, including
+  the current one, are within 2% of their maximum and the current round has no new CE mark. This keeps
+  a short bandwidth trough from bypassing confirmation. If delay subsides sooner, resume checking under
+  the saved ceiling. The initial three-round drain trial keeps its original deadline.
 
-This trades a small amount of additional queueing on a still-limited path for a chance to detect recovery.
-Clearing the guardrail restores the ordinary mode gain immediately, regardless of the check's progress.
+Confirmation costs one more measured round when a probe succeeds. Sustained fluctuations can postpone
+recovery, and a long enough upswing can still look like a capacity increase. Clearing the guardrail ends
+the check immediately.
 
 **Estimating the base RTT**: take the larger of `min_rtt_us` and the windowed minimum of `srtt` (`min_srtt_us`), rather
 than `min_rtt_us` alone -- under network reordering some packets bypass the actual queueing/transmission delay and
@@ -386,6 +395,21 @@ older slots so a later filter update cannot restore the old peak. This happens o
 even between round boundaries, before calculating cwnd or pacing. New delivery samples can raise the estimate
 immediately. An unchanged or falling baseline leaves the history intact.
 
+The two RTT minima can expire on different ACKs. A second upward change can enlarge the BDP again while
+the queue is still draining. When the base rises under a clamp with `0 < guardrail_gain < 1`, M2 also
+holds the window at or below its current size until a measured round completes. It then applies two limits.
+
+- Once per measured round, set `rebase_cwnd` to the current cwnd plus one quarter of the segments delivered
+  since the preceding round boundary, rounded up. Further ACKs in that round cannot raise this ceiling.
+- Outside the clamp, cap the CRUISE window gain at 1.25 before loss compensation. The configured cwnd
+  bounds, any lower gain and any lower drain ceiling still apply. Pacing follows its usual rules.
+
+Both limits expire after `bw_window_rtts` measured rounds sent and completed without a clamp or an
+estimate increase above 5% in one round. A clamp or such an increase restarts the count. A round with no
+measurement cannot advance it. This can delay full window growth on a variable path even after pacing
+recovers. `rebase_rounds` and `rebase_cwnd` share the CUBIC-only `ack_cnt` and `epoch_k_ms` slots.
+Switching modules resets the slots.
+
 **Bandwidth estimate**: each measured round adds its peak delivery rate to a 20-slot filter. The estimate takes
 the maximum over the most recent `bw_window_rtts` slots (12 by default) and any higher sample in the current
 round. Application-limited samples are excluded. The guardrail handles changes in delivery as follows.
@@ -398,9 +422,11 @@ round. Application-limited samples are excluded. The guardrail handles changes i
   This also applies when no measurement entered the filter that round. A dip just below the delay threshold
   cannot combine an expired peak with the full mode gain.
   The estimate also has this protection throughout the window trial, its recovery checks and the first round
-  after the extra ceiling is lifted while the guardrail remains active. After an unsuccessful trial, when
-  delay falls out of the severe range, the completed flight still reflects the longer RTT. The filter protects
-  this boundary and the first flight under the ordinary clamp so the shorter RTT cannot cause a fresh cut.
+  after the extra ceiling is lifted while the guardrail remains active. After an unsuccessful trial, the
+  smoothed RTT can fall faster than the rate sample catches up. While delay is still severe, delivering at
+  least 75% of cwnd in the completed round also qualifies for protection. This uses the segment count
+  directly so a shorter RTT cannot make a window-limited flight look like a bandwidth drop. The filter
+  also protects the boundary where severe delay ends and the first flight under the ordinary clamp.
 - With an active slowdown and delay above twice the threshold, M2 uses the window trial above and skips early
   peak clipping, including while it waits for consistent measurements. This avoids cutting both the estimate
   and the window in response to the same transient slowdown. The samples still age normally outside the

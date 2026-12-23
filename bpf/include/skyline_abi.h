@@ -252,7 +252,11 @@ struct skyline_flow_state {
      * see skyline_cubic_target()'s comment for the runaway-overshoot bug this
      * caused. Only exercised on the M2-off (B1/B2 neutrality) path.
      */
-    __u32 epoch_k_ms;
+    union {
+        __u32 epoch_k_ms;
+        /* M2 on: per-round growth ceiling while rebase_rounds is nonzero. */
+        __u32 rebase_cwnd;
+    };
     __u64 next_round_delivered;
     __u64 epoch_start_ns;
     /* PRR (RFC 6937) accounting, mirroring the kernel's own
@@ -279,7 +283,14 @@ struct skyline_flow_state {
          */
         __u32 drain_cwnd;
     };
-    __u32 ack_cnt;
+    union {
+        __u32 ack_cnt;
+        /* M2 on: clean rounds still needed before restoring the full
+         * CRUISE window gain after an upward RTT rebase. The model
+         * reset zeroes this slot on every configuration switch.
+         */
+        __u32 rebase_rounds;
+    };
     /* 1 while inside a cwnd-reduction episode (from the first
      * TCP_CA_Recovery/TCP_CA_CWR/TCP_CA_Loss entry until the matching
      * TCP_CA_Open/TCP_CA_Disorder exit). Only meaningful on the M2-off path:

@@ -77,10 +77,8 @@ min_cwnd_packets = 32
 # tuning (its section 3.4). Where a link really has 10%-20% purely random loss,
 # use the "high random loss" preset in docs/usage.md.
 [adaptive_cwnd]
-# min-RTT window: the CRUISE gains are always >= 1.0 and there is no drain
-# phase, so with too short a window the base RTT takes in the standing queue
-# this flow built itself, and the guardrail threshold and the cwnd target drift
-# up with it.
+# A short minimum-RTT window can absorb a standing queue into the
+# baseline, raising both the guardrail threshold and the cwnd target.
 min_rtt_window_s = 30
 # The bandwidth estimate is the peak of the last few rounds: the longer the
 # window, the longer it remembers samples inflated by ACK compression and rates
@@ -91,7 +89,9 @@ min_rtt_window_s = 30
 # early. A round limited by the previous clamp protects the estimate from
 # both that cut and normal window expiry while the clamp remains active.
 # If the base RTT rises during a clamp, only the current flight and up to
-# three recent measured rounds can support the old estimate.
+# three recent measured rounds can support the old estimate. With an
+# active slowdown, window growth then stays limited until a full window
+# of unclamped rounds without rapid estimate growth (docs/03-design.md section 6).
 bw_window_rtts = 12
 # STARTUP exit: this many consecutive rounds of bandwidth growth below
 # startup_growth_ratio. Only rounds that put a sample into the bandwidth filter
@@ -132,7 +132,8 @@ cruise_pacing_gain = 1.25
 # For moderate queueing the trial runs when the last sample supporting
 # half the estimate expires and can cut cwnd by at most 12.5%. While the ceiling is held,
 # small window increases check for recovery without raising the pacing
-# gain. See docs/03-design.md section 6.
+# gain. A recovery probe needs two rounds of higher delivery against a
+# stable baseline to lift the extra ceiling. See docs/03-design.md section 6.
 guardrail_gain = 0.8
 
 [loss_classifier]
