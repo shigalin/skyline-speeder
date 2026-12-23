@@ -88,7 +88,7 @@ The fields fall into six categories:
 | Category | Representative fields | Consumers |
 |---|---|---|
 | Congestion/bandwidth estimates | `min_rtt_us`/`min_srtt_us`/`bw_bps`/`bw_samples[20]`/`next_round_delivered` | The underlying estimators shared by all modules |
-| State machine state | `mode` (STARTUP/CRUISE), `plateau_rounds`, `queue_clamped` | M2 |
+| State machine state | `mode` (STARTUP/CRUISE), `plateau_rounds`, `queue_clamped`, `drain_cwnd` | M2 |
 | Loss-rate signal | `loss_rate_ppm`, `last_lost`, `last_loss_rate_delivered` | Consumed by M3; the computation itself is independent of `feature_mask` |
 | CUBIC growth core state (M2-off path only) | `w_max`, `epoch_start_ns`, `epoch_k_ms`, `tcp_cwnd`, `ack_cnt` | The framework layer's CUBIC growth core + the window cut when M2 is off |
 | PRR state (M2-off path only) | `prior_cwnd`, `prr_delivered`, `recovery_active` (the amount already sent is read from the kernel's `tp->prr_out`) | The framework layer's PRR implementation; bypassed entirely when M2 is on |
@@ -246,20 +246,24 @@ PRR.
 ```mermaid
 stateDiagram-v2
     [*] --> STARTUP
-    STARTUP --> CRUISE: bandwidth stops growing noticeably over several consecutive rounds that measured it<br/>or the queue-delay/ECN guardrail fires
+    STARTUP --> CRUISE: bandwidth stops growing noticeably over several consecutive rounds that measured it<br/>or consecutive guardrail trips, a fresh ECN CE mark, or queueing above twice the threshold
 ```
 
 - **STARTUP**: the cwnd target and the pacing rate share one gain, `startup_gain`; the aim is to find this path's
   bandwidth ceiling as fast as possible. Exit condition: bandwidth growth below a threshold for several consecutive
-  rounds, or the guardrail fires. The "several rounds" count only rounds in which a sample entered the bandwidth
-  filter: in a round that is application-limited throughout, the bandwidth estimate stays as it was, and that does not
+  rounds, or the guardrail (below) showing real congestion. A guardrail trip always slows its own round down, but since
+  leaving STARTUP is for good, a single trip adds half of `startup_plateau_rtts`, rounded up, after the normal growth
+  check. Sufficient growth clears the accumulated count before any new trip is counted. Consecutive trips, a fresh
+  ECN CE mark or queueing delay above twice the threshold end STARTUP immediately. The normal growth check
+  counts only rounds in which a sample entered the bandwidth filter. In a round that is application-limited
+  throughout, the bandwidth estimate stays as it was, and that does not
   count as "no growth" (since 0.5.1; before that it did count, and a few small responses on a long-lived connection
   could send the flow into CRUISE carrying the low estimate measured from its first burst, see "Bandwidth estimate"
   below). After exiting it goes straight into CRUISE without actively draining the queue (draining the queue is a
   queue-hygiene/fairness behaviour, which runs against the "no fairness goal" orientation).
 - **CRUISE**: cwnd target gain `cruise_inflight_gain`, pacing gain `cruise_pacing_gain`, both of which must be ≥1.0.
-  There is no periodic probing phase -- CRUISE's gain is always above 1.0 (it is already over-sending), so the
-  bandwidth estimate refreshes naturally with what is sent and needs no extra periodic probing. CRUISE is the end
+  There is no periodic probing phase. A pacing gain above 1.0 lets the bandwidth estimate grow as new samples
+  arrive. A gain of exactly 1.0 leaves no such headroom without compensation. CRUISE is the end
   state: once entered, it is never left unless everything is reset (a configuration switch/a new connection).
 
 **cwnd target computation**:
@@ -308,21 +312,39 @@ after Loss ended).
 and computes no reduction at all -- the most direct expression of the design principle "loss carries no congestion
 information by default". The only thing that can still restrain a flow is the guardrail below.
 
-**Queue-delay/ECN guardrail -- a one-shot clamp, not a sticky mode**: `flow->queue_clamped` is recomputed every round
-(true if either the queue delay exceeds the guardrail or a fresh ECN CE mark appears), and when it is true the round's
-gain is clamped to `guardrail_gain`. On pacing the guardrail always wins: the guardrail gain replaces "mode gain × loss
+**Queue-delay/ECN guardrail**. Each round with M2 on, `flow->queue_clamped` is nonzero if queueing exceeds the
+threshold or a fresh ECN CE mark appears. The round's gain is then clamped to `guardrail_gain`. On pacing the
+guardrail gain replaces "mode gain × loss
 compensation factor" outright, and pacing rate = measured bandwidth × `guardrail_gain`. On the cwnd target the
-guardrail replaces only the mode gain, and the loss compensation factor still multiplies after it, so the clamped
-target is `BDP × guardrail_gain × 1/(1-p)` -- cwnd only needs not to be the limit; what actually holds the sending
-speed down is pacing. A `guardrail_gain` in `(0.0, 1.0)` is a real active slowdown (pacing drops to that fraction of
+guardrail replaces only the mode gain. The clamped target is `BDP × guardrail_gain × remaining M3 factor`
+(section 7). Since BDP uses base RTT, this window can limit delivery below the pacing rate when RTT rises.
+A `guardrail_gain` in `(0.0, 1.0)` is a real active slowdown (pacing drops to that fraction of
 the measured bandwidth); `0.0` means only cancelling the speed-up without actively slowing down (the gain returns to a
-neutral 1.0). The guardrail is evaluated every round only when M2 is on. It is re-evaluated from scratch every round,
-with no "enter/exit" state transition: the round after the trigger condition disappears, the original gain is restored
-immediately.
+neutral 1.0). The first round with neither signal restores the original gain and clears any extra window limit.
 
 Guardrail threshold = `max(max_queue_delay_ms, base RTT × max_queue_delay_ratio)`, so the threshold loosens
 automatically on high-RTT links (the same queueing delay is a smaller fraction of the base RTT); with
 `max_queue_delay_ratio=0` it reduces to the fixed absolute value alone.
+
+**Draining a severe queue**. When capacity falls, a long queue can make the flow appear limited by its own
+window. Retaining the old bandwidth estimate then keeps the queue full. With an active slowdown, M2 can test
+a smaller window without lowering the bandwidth estimate or changing the pacing gain.
+
+1. The preceding round was clamped, delay is above twice the queue threshold, and the latest two measured
+   peaks are both below half the previous estimate. The lower peak must reach at least 80% of the higher one
+   to exclude a partial flight during a rate change.
+2. The higher peak multiplied by `base RTT + 1.8 × queue threshold` gives a window budget, converted to
+   packets. M2 tries this ceiling only if it is positive and below the current cwnd. It stays fixed for three
+   measured rounds so that a reduced flight cannot successively shrink its own budget. The configured window
+   floor and ceiling still apply.
+3. If queueing remains above the ordinary threshold but falls to at most twice that threshold, the ceiling
+   stays in effect. If delay is still severe after the trial or becomes severe again, the ordinary clamp
+   resumes without another trial during the same uninterrupted run of measured queue hits. An unmeasured
+   round or a CE mark without excessive queueing cancels the extra limit. CE alone never starts a trial.
+
+The nonzero values of `queue_clamped` track these steps. The cap shares storage with the CUBIC-only
+`tcp_cwnd` field. A module switch resets the model before the new interpretation is used. While the cap is
+held, capacity recovery can take longer to detect if the delay remains above the ordinary threshold.
 
 **Estimating the base RTT**: take the larger of `min_rtt_us` and the windowed minimum of `srtt` (`min_srtt_us`), rather
 than `min_rtt_us` alone -- under network reordering some packets bypass the actual queueing/transmission delay and
@@ -334,8 +356,25 @@ computed threshold is too small and easily triggered by scheduling noise is cove
 
 **Bandwidth estimate**: each measured round adds its peak delivery rate to a 20-slot filter. The estimate takes
 the maximum over the most recent `bw_window_rtts` slots (12 by default) and any higher sample in the current
-round. Application-limited samples are excluded. This estimator systematically underestimates by a factor of `1-p` (`p`
-being the loss rate); see M3's compensation in section 7.
+round. Application-limited samples are excluded. The guardrail handles changes in delivery as follows.
+
+- If the round just completed was clamped, `skyline_clamp_limited()` compares its peak with the lower of
+  `previous estimate × guardrail_gain` and `cwnd × MSS × 8 / smoothed RTT in seconds`. At or above 75% of that
+  limit, the sender's own clamp can explain the rate. The real sample still enters the filter, but the previous
+  estimate acts as a floor for this update, even if the old peak expires. A higher sample can still raise it.
+  The three trial rounds and the first round after a failed trial also protect the estimate, since their
+  samples can span the change in window size.
+- With an active slowdown and delay above twice the threshold, M2 uses the window trial above and skips early
+  peak clipping, including while it waits for consistent measurements. This avoids cutting both the estimate
+  and the window in response to the same transient slowdown. The samples still age normally outside the
+  protected rounds.
+- On other guardrail hits without estimate protection, `skyline_drop_stale_peak()` takes the best of the last three completed
+  measured rounds and the new round's first eligible sample on the boundary ACK. If that best is below 75% of
+  `guardrail_gain × estimate`, it limits older slots and the estimate to 1.25 times that best. This lets a real
+  capacity drop take effect before the old peak expires. Loss alone never triggers the cut.
+
+The effective gain for the unset value 0 is 1.0. The filter measures delivered data, so random loss
+can reduce its estimate by a factor of `1-p`. Section 7 describes the compensation.
 
 Samples whose interval (`rate_sample.interval_us`) exceeds `2 × srtt` are not accepted either: such a sample spans a
 timer wait -- the SACK for a tail loss probe (TLP) is "1 packet delivered in PTO + one RTT", the acknowledgement of a
@@ -385,9 +424,9 @@ to fill `startup_plateau_rtts`, and the flow entered CRUISE with the estimate me
 burst was often still limited by the client's not-yet-grown receive window, so the estimate was low -- and from then
 on every burst was sent at `cruise_pacing_gain` times that estimate -- CRUISE can climb by at most that factor (1.25
 by default) per round, and a burst shorter than one RTT is application-limited from start to finish and cannot refresh
-the estimate. Now these rounds do not count: the flow stays in STARTUP until `startup_plateau_rtts` consecutive rounds
-that measured bandwidth stop growing, or the guardrail fires; the kernel's BBR also skips application-limited rounds
-in the same check (`bbr_check_full_bw_reached()`).
+the estimate. These rounds no longer advance or reset the growth check. The guardrail still applies the separate
+exit rules above. The kernel's BBR also skips application-limited rounds in its growth check
+(`bbr_check_full_bw_reached()`).
 
 **Aggressive initial window**: `initial_cwnd_packets` can override the kernel's own initial window (the standard IW10
 needs several RTTs to grow to a large cwnd at high RTT); `0` means no override.
@@ -412,15 +451,24 @@ compensation factor. This lets steady losses below 8‰ accumulate from zero.
 
 ```
 p = min(round(loss_rate_ppm / 1000), loss_inflation_max_ratio converted to permille, 500‰ cap)
-compensation factor = 1000 × 1000 / (1000 - p)   # i.e. 1/(1-p)
+full factor = 1000 × 1000 / (1000 - p)   # 1/(1-p) in permille
+remaining factor = full factor - floor((full factor - 1000) × steps / 16)
 ```
+
+**Withdrawing compensation in CRUISE**. A policer or shallow buffer can drop excess traffic without building a
+queue. In that case sending more may raise the loss estimate without improving delivery. With M2 on,
+`skyline_trim_inflation()` withdraws the part above 1.0 in up to 16 steps, one per measured round. It resets the
+count to zero if the round's peak is below 95% of **either** the estimate at the start of the round or the updated
+estimate, or if the estimate grows by more than 5%. The comparison precedes any early cut to an old peak.
+With `bw_window_rtts = 1`, **any** drop below the opening estimate resets the count. The updated estimate may
+already equal the lower sample, and there is no older peak to prevent several small declines from adding up.
+Unmeasured rounds leave the count alone. STARTUP and flows with M2 off use zero steps.
 
 With M3 off or `loss_inflation_max_ratio=0.0` the compensation factor is always 1.0 (no effect at all). The 500‰ cap
 (compensation up to at most 2.0 times) is a safety valve against over-compensating at extreme measured loss rates.
 The factor is consumed by both M2's cwnd target computation and M4's pacing computation. On pacing it is applied
 before the guardrail clamp and is replaced entirely when the guardrail fires (the guardrail has the final veto); on
-the cwnd target it multiplies after the guardrail gain and still inflates the target when the guardrail fires (see
-section 6).
+the cwnd target the remaining factor multiplies after the guardrail gain and may be 1.0 (section 6).
 
 ## 8. M4: Pacing
 
@@ -451,10 +499,8 @@ pacing. It is applied **after** the guardrail clamp, in the same order as the cw
 socket's `SO_MAX_PACING_RATE` still apply last. At 32 packets, 1448 bytes and 85 ms it is 4.4 Mbit/s, which on the
 links this project targets comes into play only when the estimate is broken.
 
-**Why no positive-feedback death spiral forms**: the CRUISE/STARTUP gains are always ≥1.0 (configuration validation
-enforces this), and the only case below 1.0 (the guardrail firing) is a one-shot clamp, re-evaluated every round and
-never sustained continuously, so there is no unbounded positive feedback of the form "low gain → underestimated
-bandwidth → even lower gain".
+The guardrail can fire in consecutive rounds while a queue persists. Section 6 explains when a low delivery
+sample can be explained by the previous clamp and how the filter handles it.
 
 ## 9. The cgroup policy and the TC program
 

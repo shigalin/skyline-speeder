@@ -221,6 +221,10 @@ struct skyline_flow_state {
     __u32 config_seq;
     __u32 mode;
     __u32 counted;
+    /* STARTUP: progress towards startup_plateau_rtts, a lone guardrail trip
+     * counting as half of it. CRUISE: how many SKYLINE_INFLATION_STEPS of
+     * M3's compensation are withdrawn (skyline_trim_inflation()).
+     */
     __u32 plateau_rounds;
     __u32 prior_cwnd;
     __u32 w_max;
@@ -268,7 +272,13 @@ struct skyline_flow_state {
      * Reset to the pre-cut cwnd / 0 whenever skyline_grow_cwnd() (M2 off) starts a
      * fresh growth epoch. Only exercised on the M2-off path.
      */
-    __u32 tcp_cwnd;
+    union {
+        __u32 tcp_cwnd;
+        /* M2 on: a temporary window ceiling during a severe queue. Switching
+         * M2 resets the model before the other interpretation is used.
+         */
+        __u32 drain_cwnd;
+    };
     __u32 ack_cnt;
     /* 1 while inside a cwnd-reduction episode (from the first
      * TCP_CA_Recovery/TCP_CA_CWR/TCP_CA_Loss entry until the matching
@@ -291,16 +301,14 @@ struct skyline_flow_state {
      */
     __u32 last_lost;
     __u32 last_loss_rate_delivered;
-    /* One-shot-per-round clamp set by skyline_update_model() when the queue-
+    /* Zero or a nonzero skyline_clamp state. Re-evaluated by
+     * skyline_update_model() every round. Set when the queue-
      * delay guardrail trips or a fresh ECN CE mark lands -- the only thing
      * still allowed to restrain a loss-tolerant flow. Consumed by
      * skyline_set_cwnd_target() and skyline_apply_pacing(), which use
      * guardrail_gain_permille instead of the mode gain for the rest of the
-     * round (see that field's doc comment), then recomputed fresh next
-     * round -- deliberately not sticky: a one-shot clamp that reasserts
-     * itself every round a real signal is present is exactly as protective,
-     * without the risk of a sticky mode never finding a clean exit condition
-     * under sustained loss. Only set while M2 is on.
+     * round. A severe queue can also cap cwnd at drain_cwnd. Clearing the
+     * guardrail ends that trial immediately. Only set while M2 is on.
      */
     __u32 queue_clamped;
     /* The flow's own copy of the configuration it runs on, taken by

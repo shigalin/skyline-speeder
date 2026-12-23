@@ -37,6 +37,13 @@
  * very high measured loss could still overshoot into self-inflicted
  * congestion, hence a ceiling at all. */
 #define SKYLINE_LOSS_INFLATION_MAX_PERMILLE 500U
+/* How many of the latest measured rounds count as what the path delivers
+ * now, against the peak of the whole window -- see
+ * skyline_drop_stale_peak(). */
+#define SKYLINE_BW_RECENT_ROUNDS 3
+/* Rounds over which CRUISE withdraws loss compensation that buys no
+ * delivery -- see skyline_trim_inflation(). */
+#define SKYLINE_INFLATION_STEPS 16U
 #define min_t(type, left, right) ((type)(left) < (type)(right) ? (type)(left) : (type)(right))
 #define max_t(type, left, right) ((type)(left) > (type)(right) ? (type)(left) : (type)(right))
 
@@ -428,10 +435,14 @@ static __always_inline __u64 skyline_queue_delay_us(struct tcp_sock *tp,
  * bw_bps*base_rtt undershoots by exactly (1-p). Returns 1000 (neutral, 1.0x)
  * whenever M3 is off or loss_inflation_max_permille is unset (0, the
  * default) -- a strict identity everywhere this isn't explicitly opted into.
+ *
+ * In CRUISE only the part that buys delivery is kept: flow->plateau_rounds
+ * withdraws the rest, see skyline_trim_inflation().
  */
 static __always_inline __u32 skyline_loss_inflation_permille(struct skyline_flow_state *flow,
                                                           const struct skyline_config *config)
 {
+    __u32 inflation;
     __u32 p;
 
     if (!(config->feature_mask & SKYLINE_FEATURE_LOSS_CLASSIFIER))
@@ -441,7 +452,167 @@ static __always_inline __u32 skyline_loss_inflation_permille(struct skyline_flow
     p = (flow->loss_rate_ppm + 500U) / 1000U;
     p = min_t(__u32, p, config->loss_inflation_max_permille);
     p = min_t(__u32, p, SKYLINE_LOSS_INFLATION_MAX_PERMILLE);
-    return 1000U * 1000U / (1000U - p);
+    inflation = 1000U * 1000U / (1000U - p);
+    if ((config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) &&
+        flow->mode == SKYLINE_MODE_CRUISE) {
+        __u32 trimmed = min_t(__u32, flow->plateau_rounds, SKYLINE_INFLATION_STEPS);
+
+        inflation -= (inflation - 1000U) * trimmed / SKYLINE_INFLATION_STEPS;
+    }
+    return inflation;
+}
+
+/* Finds out, once per measured round in CRUISE, how much of M3's compensation
+ * the path needs. The loss rate alone cannot tell: at a policer or a shallow
+ * buffer the excess is dropped without a queue, the guardrail stays silent,
+ * and 1/(1-p) raises the very loss it is computed from up to its cap, while
+ * delivery stays where it was. So the compensation is withdrawn one step of
+ * SKYLINE_INFLATION_STEPS per round for as long as the round still delivers
+ * 95% of both the opening and updated estimates. A one-round window has
+ * no older peak to resist successive small declines, so any fall below
+ * the opening estimate restores compensation there. On a path
+ * with random loss the mode gain alone no longer covers, delivery drops and
+ * the compensation is needed. Bringing it back in steps let the estimate
+ * slide down with the delivery. It is also back in full when the estimate
+ * grows by more than 5%, where sending more does buy delivery.
+ * The count lives in flow->plateau_rounds, which has no other use once
+ * STARTUP is over.
+ */
+static __always_inline void skyline_trim_inflation(struct skyline_flow_state *flow)
+{
+    __u64 reference = max_t(__u64, flow->prior_round_bw_bps, flow->bw_bps);
+
+    if ((flow->config.bw_window_rtts == 1 && flow->bw_samples[0] < flow->prior_round_bw_bps) ||
+        flow->bw_bps * 20ULL > flow->prior_round_bw_bps * 21ULL ||
+        flow->bw_samples[0] * 20ULL < reference * 19ULL)
+        flow->plateau_rounds = 0;
+    else if (flow->plateau_rounds < SKYLINE_INFLATION_STEPS)
+        flow->plateau_rounds++;
+}
+
+static __always_inline __u32 skyline_guardrail_gain(const struct skyline_config *config)
+{
+    return config->guardrail_gain_permille ? config->guardrail_gain_permille : 1000U;
+}
+
+enum skyline_clamp {
+    SKYLINE_CLAMP_OFF,
+    SKYLINE_CLAMP_NORMAL,
+    SKYLINE_DRAIN_START,
+    SKYLINE_DRAIN_SETTLE,
+    SKYLINE_DRAIN_CHECK,
+    SKYLINE_DRAIN_HOLD,
+    SKYLINE_DRAIN_RELEASE,
+    SKYLINE_DRAIN_DONE,
+};
+
+/* A real bandwidth drop can itself lengthen srtt until cwnd / srtt matches
+ * delivery. Test a smaller window before trusting that explanation forever.
+ * Require two similar low peaks to filter out partial flights at a rate change.
+ * Size the trial once, for a delay just inside the severe-queue threshold.
+ * Recomputing the cap from each smaller flight would ratchet cwnd down.
+ */
+static __always_inline __u32 skyline_queue_clamp(struct tcp_sock *tp,
+                                              struct skyline_flow_state *flow,
+                                              __u64 threshold, bool severe)
+{
+    __u32 state = flow->queue_clamped;
+    __u64 high, low, rtt, packets;
+
+    /* Allow the old flight to drain and srtt to settle. If the delay stays
+     * severe, the path itself may have got longer. Restore the normal clamp
+     * and don't repeat the trial during this run of guardrail hits.
+     */
+    if (state == SKYLINE_DRAIN_START || state == SKYLINE_DRAIN_SETTLE)
+        return state + 1;
+    if (state == SKYLINE_DRAIN_CHECK || state == SKYLINE_DRAIN_HOLD)
+        return severe ? SKYLINE_DRAIN_RELEASE : SKYLINE_DRAIN_HOLD;
+    if (state == SKYLINE_DRAIN_RELEASE || state == SKYLINE_DRAIN_DONE)
+        return SKYLINE_DRAIN_DONE;
+    if (!state || !severe)
+        return SKYLINE_CLAMP_NORMAL;
+
+    high = max_t(__u64, flow->bw_samples[0], flow->bw_samples[1]);
+    low = min_t(__u64, flow->bw_samples[0], flow->bw_samples[1]);
+    if (high * 2 >= flow->prior_round_bw_bps || low * 5 < high * 4)
+        return SKYLINE_CLAMP_NORMAL;
+    rtt = skyline_base_rtt_us(flow) + threshold * 9 / 5;
+    /* Use kB/s and microseconds so both factors fit in 32 bits. A variable
+     * overflow test lowers to a 128-bit multiply the BPF target cannot emit.
+     */
+    if (rtt > 0xffffffffU || high / 8000ULL > 0xffffffffU)
+        return SKYLINE_CLAMP_NORMAL;
+    packets = (high / 8000ULL) * rtt / 1000U / max_t(__u32, tp->mss_cache, 1U);
+    if (!packets || packets >= tp->snd_cwnd)
+        return SKYLINE_CLAMP_NORMAL;
+    flow->drain_cwnd = packets;
+    return SKYLINE_DRAIN_START;
+}
+
+/* The preceding clamp limited both pacing and cwnd. At a standing queue
+ * the window was sized for base RTT but takes a full srtt to turn over.
+ * Delivery within 25% of either limit cannot establish that the path got
+ * slower. Keep recording real samples, but don't let the clamp ratchet the
+ * estimate down, either by early clipping or by aging out the peak.
+ */
+static __always_inline bool skyline_clamp_limited(struct tcp_sock *tp,
+                                               struct skyline_flow_state *flow,
+                                               const struct skyline_config *config)
+{
+    __u64 srtt = tp->srtt_us >> 3;
+    __u64 window = (__u64)tp->snd_cwnd * tp->mss_cache;
+    __u64 limit = flow->prior_round_bw_bps * skyline_guardrail_gain(config) / 1000U;
+
+    if (!flow->queue_clamped || !limit)
+        return false;
+    /* Samples straddling a window change still reflect the old window.
+     * Don't shrink the estimate too, including on the first round back.
+     */
+    if ((flow->queue_clamped >= SKYLINE_DRAIN_START && flow->queue_clamped <= SKYLINE_DRAIN_CHECK) ||
+        flow->queue_clamped == SKYLINE_DRAIN_RELEASE)
+        return true;
+    if (srtt && window && window <= ~0ULL / (8ULL * USEC_PER_SEC)) {
+        __u64 window_bps = window * 8ULL * USEC_PER_SEC / srtt;
+
+        limit = min_t(__u64, limit, window_bps);
+    }
+    return flow->round_rate_bps * 4ULL >= limit * 3ULL;
+}
+
+/* Drops a peak the path no longer delivers, instead of waiting for it to
+ * leave the window. Called for a measured round that ended with the guardrail
+ * tripped. While a queue stands the bottleneck is busy, so the delivery rate
+ * is what it carries now; the clamp alone does not help there, because it
+ * paces at guardrail_gain times the old peak. skyline_clamp_limited() first
+ * rules out a round limited by our own window or pacing. The new estimate
+ * keeps a quarter of headroom: with none, the clamp drained the queue and
+ * then left the link partly idle. Needs SKYLINE_BW_RECENT_ROUNDS measured
+ * rounds, so one bad round changes nothing. Loss without a queue never gets
+ * here: on its own it carries no congestion information.
+ */
+static __always_inline void skyline_drop_stale_peak(struct skyline_flow_state *flow,
+                                                const struct skyline_config *config)
+{
+    __u32 gain = skyline_guardrail_gain(config);
+    __u64 recent = flow->round_rate_bps;
+    __u64 ceiling;
+
+    if (!flow->bw_samples[SKYLINE_BW_RECENT_ROUNDS - 1])
+        return;
+#pragma unroll
+    for (int offset = 0; offset < SKYLINE_BW_RECENT_ROUNDS; offset++) {
+        if (flow->bw_samples[offset] > recent)
+            recent = flow->bw_samples[offset];
+    }
+    if (recent * 4000ULL >= flow->bw_bps * 3ULL * gain)
+        return;
+    ceiling = recent * 5ULL / 4ULL;
+#pragma unroll
+    for (int offset = SKYLINE_BW_RECENT_ROUNDS; offset < SKYLINE_BW_SAMPLES; offset++) {
+        if (flow->bw_samples[offset] > ceiling)
+            flow->bw_samples[offset] = ceiling;
+    }
+    flow->bw_bps = ceiling;
 }
 
 /* Whether a delivery-rate sample that is not app-limited says anything about
@@ -533,6 +704,7 @@ static __always_inline bool skyline_update_model(struct sock *sk,
     /* Whether the round that just ended took a sample into the filter --
      * see the STARTUP plateau check below. */
     bool measured_round = false;
+    bool clamp_limited = false;
 
     if (sample->rtt_us > 0 &&
         (!flow->min_rtt_us || (__u64)sample->rtt_us < flow->min_rtt_us ||
@@ -556,8 +728,10 @@ static __always_inline bool skyline_update_model(struct sock *sk,
 
     if (new_round && flow->round_rate_bps) {
         __u32 window = min_t(__u32, config->bw_window_rtts, SKYLINE_BW_SAMPLES);
-        __u64 maximum = 0;
+        __u64 maximum;
 
+        clamp_limited = skyline_clamp_limited(tp, flow, config);
+        maximum = clamp_limited ? flow->prior_round_bw_bps : 0;
 #pragma unroll
         for (int offset = SKYLINE_BW_SAMPLES - 1; offset > 0; offset--)
             flow->bw_samples[offset] = flow->bw_samples[offset - 1];
@@ -627,12 +801,20 @@ static __always_inline bool skyline_update_model(struct sock *sk,
         __u64 queue_delay = skyline_queue_delay_us(tp, flow);
         __u64 max_queue_delay = skyline_max_queue_delay_us(flow, config);
         bool fresh_ce = tp->delivered_ce != flow->last_delivered_ce;
+        bool was_clamped = flow->queue_clamped;
+        bool queued = max_queue_delay && queue_delay > max_queue_delay;
+        bool severe = queued && queue_delay > 2 * max_queue_delay;
+        bool can_drain = queued && measured_round && skyline_guardrail_gain(config) < 1000U;
 
-        /* One-shot-per-round clamp (recomputed fresh every round), not a
-         * sticky mode -- see flow->queue_clamped's doc comment in
-         * skyline_abi.h.
+        /* Only continue the trial while queueing is still measurable.
+         * CE alone calls for the ordinary clamp.
          */
-        flow->queue_clamped = (max_queue_delay && queue_delay > max_queue_delay) || fresh_ce;
+        if (can_drain)
+            flow->queue_clamped = skyline_queue_clamp(tp, flow, max_queue_delay, severe);
+        else if (queued || fresh_ce)
+            flow->queue_clamped = SKYLINE_CLAMP_NORMAL;
+        else
+            flow->queue_clamped = SKYLINE_CLAMP_OFF;
         if (metric)
             metric->guardrail_rounds++;
         if (flow->queue_clamped) {
@@ -669,10 +851,34 @@ static __always_inline bool skyline_update_model(struct sock *sk,
                 else
                     flow->plateau_rounds = 0;
             }
-            if (flow->plateau_rounds >= config->startup_plateau_rtts ||
-                flow->queue_clamped)
+            /* The clamp above slows this round down whatever happens here.
+             * Leaving STARTUP is for good, though, and one round over the
+             * threshold may be jitter or a passing burst: ending STARTUP on
+             * it kept the flow at CRUISE's gain on whatever it had measured
+             * so far. So a single trip only counts as half a plateau, which
+             * a round of real growth clears again, and STARTUP ends on the
+             * second trip in a row or the second without growth in between.
+             * A CE mark, or a queue twice the threshold, ends it at once.
+             */
+            if (flow->queue_clamped) {
+                if (was_clamped || fresh_ce || severe)
+                    flow->plateau_rounds = config->startup_plateau_rtts;
+                else
+                    flow->plateau_rounds += (config->startup_plateau_rtts + 1U) / 2U;
+            }
+            if (flow->plateau_rounds >= config->startup_plateau_rtts) {
                 skyline_transition(sk, flow, SKYLINE_MODE_CRUISE, metric);
+                flow->plateau_rounds = 0;
+            }
+        } else if (measured_round) {
+            skyline_trim_inflation(flow);
         }
+        /* During a severe queue, wait for two consistent samples for the
+         * window trial. Clipping the estimate on a partial flight first
+         * would reduce both pacing and cwnd before the trial even starts.
+         */
+        if (measured_round && flow->queue_clamped && !clamp_limited && !(can_drain && severe))
+            skyline_drop_stale_peak(flow, config);
         flow->prior_round_bw_bps = flow->bw_bps;
         flow->last_delivered_ce = tp->delivered_ce;
     }
@@ -837,7 +1043,7 @@ static __always_inline void skyline_apply_pacing(struct sock *sk,
      * a configured value below 1000 makes it a real reduction.
      */
     if (flow->queue_clamped)
-        gain = config->guardrail_gain_permille ? config->guardrail_gain_permille : 1000U;
+        gain = skyline_guardrail_gain(config);
 
     rate = flow->bw_bps * gain / 1000U;
     floor_bps = skyline_pacing_floor_bps(tp, flow, config);
@@ -922,13 +1128,15 @@ static __always_inline void skyline_set_cwnd_target(struct tcp_sock *tp,
                                           : config->cruise_inflight_permille;
     /* The guardrail takes the mode gain's place here as it does for the
      * pacing rate, but skyline_bdp_packets() still multiplies in M3's loss
-     * inflation afterwards: the target is BDP x guardrail gain x 1/(1-p),
+     * inflation afterwards: the target uses the remaining M3 compensation,
      * while the pacing rate is bw_bps x guardrail gain, without the
      * inflation (see guardrail_gain_permille's doc comment in skyline_abi.h).
      */
     if (flow->queue_clamped)
-        gain = config->guardrail_gain_permille ? config->guardrail_gain_permille : 1000U;
+        gain = skyline_guardrail_gain(config);
     target = skyline_bdp_packets(tp, flow, config, gain, inflation);
+    if (flow->queue_clamped >= SKYLINE_DRAIN_START && flow->queue_clamped <= SKYLINE_DRAIN_HOLD)
+        target = min_t(__u32, target, flow->drain_cwnd);
     tp->snd_cwnd = target;
     if (config->max_cwnd_packets && tp->snd_cwnd > config->max_cwnd_packets)
         tp->snd_cwnd = config->max_cwnd_packets;

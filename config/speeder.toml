@@ -87,7 +87,9 @@ min_rtt_window_s = 30
 # from before the bottleneck narrowed, and the easier the pacing rate drifts
 # away from what the link delivers now. A round is about one RTT; 12 keeps the
 # window of about 12 RTT that the production tuning chose as 6 rounds of about
-# two RTT each (before ABI 9). 1..=20.
+# two RTT each (before ABI 9). 1..=20. The guardrail can cut an old peak
+# early. A round limited by the previous clamp protects the estimate from
+# both that cut and normal window expiry.
 bw_window_rtts = 12
 # STARTUP exit: this many consecutive rounds of bandwidth growth below
 # startup_growth_ratio. Only rounds that put a sample into the bandwidth filter
@@ -95,7 +97,9 @@ bw_window_rtts = 12
 # (since 0.5.1; before, a few small responses on a long-lived connection could
 # send a flow into CRUISE for good with too low an estimate). A test that fires
 # too early does the same. 10 rounds of about one RTT keep the 5 rounds of
-# about two RTT the production tuning chose (before ABI 9).
+# about two RTT the production tuning chose (before ABI 9). A guardrail
+# trip adds half this count, rounded up. Consecutive trips, a fresh CE mark
+# or queueing above twice the threshold end STARTUP immediately.
 startup_plateau_rtts = 10
 startup_growth_ratio = 0.20
 # The single gain of SKYLINE_MODE_STARTUP (shared by the cwnd target and the
@@ -121,7 +125,9 @@ cruise_pacing_gain = 1.25
 # (gain back to 1.0) but actively slow down. 0.8 = down to 80% of the measured
 # bandwidth, a starting value still to be validated by small experiments, not a
 # value proven optimal; 0.0 means only cancel the acceleration without slowing
-# down (gain back to 1.0).
+# down (gain back to 1.0). A gain strictly between 0 and 1 also allows
+# a temporary cwnd ceiling if a severe queue persists and two measured
+# rounds indicate a large drop in delivery. See docs/03-design.md section 6.
 guardrail_gain = 0.8
 
 [loss_classifier]
@@ -132,7 +138,12 @@ guardrail_gain = 0.8
 # most 1.11x): enough to offset the bandwidth underestimate that single-digit
 # percentages of random loss cause. Capped higher, it is a positive feedback
 # loop on a congestion bottleneck -- the more it loses, the more it compensates,
-# the more it sends, the more it loses -- and only the guardrail can break it.
+# the more it sends, the more it loses -- that only the guardrail, or CRUISE
+# withdrawing compensation that buys no delivery, can break. With M2 on,
+# CRUISE restores full compensation when a measured round delivers less
+# than 95% of either the previous or the updated bandwidth estimate,
+# or the estimate grows by more than 5%. With bw_window_rtts = 1, any
+# drop below the previous estimate restores full compensation.
 # Where a link really has 10%-20% purely random loss (the environment
 # docs/04-performance-report.md measured), set it back to 0.5 (2.0x, covering
 # that upper loss bound with headroom for the retransmission overhead).

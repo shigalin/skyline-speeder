@@ -990,7 +990,7 @@ fn parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus) {
         if m2 { Mark::Good } else { Mark::Off },
         "startup exit",
         &format!(
-            "under {:.0}% growth in {} measured rounds, or a guardrail trip",
+            "under {:.0}% growth for {} measured rounds, each guardrail trip adds half that count, CE or >2x delay threshold exits immediately",
             tuning.startup_growth_ratio * 100.0,
             tuning.startup_plateau_rtts
         ),

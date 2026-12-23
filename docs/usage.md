@@ -145,7 +145,7 @@ sudo ssctl reset-module-config
 | `--cruise-inflight-gain` | **The most it may send beyond the theoretical value in the steady phase** | Holds up better under heavy loss | Cannot get data out under heavy loss | `3.0` |
 | `--cruise-pacing-gain` | **The steady-phase sending rate as a multiple of the estimated bandwidth** | More aggressive; may build a queue | More conservative; lower throughput | `1.25` |
 | `--guardrail-gain` | **What fraction of the rate to drop to when real congestion is detected** (self-protection) | Cuts less; more aggressive | Cuts harder; safer | `0.8` |
-| `--loss-inflation-max-ratio` | **The highest loss rate it compensates for** (it sends `1/(1-p)` as much: 0.10 ≈ 11% more, 0.5 = twice as much) | More compensation on random-loss links; on a congested bottleneck, the more it loses the more it sends | Less compensation; less likely to overload the link by itself | `0.10` |
+| `--loss-inflation-max-ratio` | **The highest loss rate it compensates for** (up to 11% more at 0.10, twice as much at 0.5). With adaptive cwnd in CRUISE the boost tapers while delivery holds up | More compensation on random-loss links; on a congested bottleneck, the more it loses the more it sends | Less compensation; less likely to overload the link by itself | `0.10` |
 | `--max-queue-delay-ms` | **How many milliseconds of queueing delay count as congestion** | Slows down later; higher latency | Slows down sooner; lower latency | `70` |
 | `--startup-gain` | **How hard a new connection ramps up at the start** | Faster ramp-up; may overshoot | Slower ramp-up, steadier | `3.0` |
 | `--initial-cwnd-packets` | **How many packets to send right from the start** (without probing slowly) | Faster small-file transfers | More conservative | `100` |
@@ -280,9 +280,9 @@ sudo systemctl restart skyline-speederd.service    # the attach unit restarts al
 
 | Parameter | Allowed range | Notes |
 |---|---|---|
-| `--bw-window-rtts` | **1 – 20** | Default 12; 20 is a hard cap (the slots of the per-flow filter) |
+| `--bw-window-rtts` | **1 – 20** | Default 12. The guardrail can cut stale peaks early or hold the estimate if the previous clamp limited delivery. At 1, any drop in measured delivery below the previous estimate restores full loss compensation in CRUISE |
 | `--loss-inflation-max-ratio` | **0 – 0.5** | Default 0.10; 0.5 is the cap hard-coded on the BPF side (500‰) |
-| `--guardrail-gain` | 0 – 1.0 | 1.0 = only cancels the boost, never slows down; 0 has the same effect as 1.0 (it does not turn the guardrail off) |
+| `--guardrail-gain` | 0 – 1.0 | 0 and 1 both cancel the boost. Values in between reduce pacing and allow a temporary window limit if queueing is severe and delivery falls sharply |
 | `--startup-growth-ratio` | 0 – 1.0 | |
 | `--startup-gain` / `--cruise-*-gain` | **1.0 – 1000** | The larger it is, the more easily a queue builds. The cap was added in 0.5.2: beyond it, the kernel side's 32-bit multiplication of the gain by the loss compensation wraps around to a very small value |
 | `--max-cwnd-packets` | ≥ 4 | |

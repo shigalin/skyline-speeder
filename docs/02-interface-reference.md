@@ -423,13 +423,13 @@ the file have no effect; when downgrading to 0.5.0 or newer, first remove the ke
 | Field | Type | Description |
 |---|---|---|
 | `min_rtt_window_s` | u32 | Length of the minimum-RTT sliding window (seconds), range 1-4294 (from 0.5.2 on: `0` makes the base RTT always equal the current RTT, so the queue-delay guardrail never sees any queueing; the kernel side stores it in 32-bit microseconds) |
-| `bw_window_rtts` | u32 | Length of the bandwidth estimate window: the number of rounds in which a sample entered the filter (a round is about one RTT during continuous transfers, `docs/03-design.md` section 3), range 1-20 (from ABI 9; 1-10 before, when a round was about two RTT) |
-| `startup_plateau_rtts` | u32 | Number of consecutive rounds needed to judge that bandwidth growth has hit a "plateau", which triggers the STARTUP→CRUISE switch; only rounds in which a sample entered the bandwidth filter count, and a round that is application-limited throughout does not (from 0.5.1 on) |
+| `bw_window_rtts` | u32 | Length of the bandwidth estimate window: the number of rounds in which a sample entered the filter (a round is about one RTT during continuous transfers, `docs/03-design.md` section 3), range 1-20 (from ABI 9; 1-10 before, when a round was about two RTT). A guardrail trip can cut an old peak early. A round whose delivery reaches at least 75% of the lower of the previous clamp's pacing and window limits retains the previous estimate as a floor, even when a slot expires (`docs/03-design.md` section 6) |
+| `startup_plateau_rtts` | u32 | Number of consecutive rounds needed to judge that bandwidth growth has hit a "plateau", which triggers the STARTUP→CRUISE switch; only rounds in which a sample entered the bandwidth filter count, and a round that is application-limited throughout does not (from 0.5.1 on). A guardrail trip adds half this number rounded up, in addition to the normal growth check. Consecutive trips, a fresh ECN CE mark or queueing above twice the threshold end STARTUP (`docs/03-design.md` section 6) |
 | `startup_growth_ratio` | f64 | Growth below this ratio counts as a plateau, range 0.0-1.0 |
 | `startup_gain` | f64 | The single gain in STARTUP, applied to both the cwnd target and the pacing rate, range 1.0-1000 |
 | `cruise_inflight_gain` | f64 | The cwnd-target gain in CRUISE, range 1.0-1000 -- deliberately looser than `cruise_pacing_gain`: cwnd only needs not to be the limiting factor, and the real rate limiter is pacing |
 | `cruise_pacing_gain` | f64 | The pacing-rate gain in CRUISE (the rate limit actually in effect when M4 is on), range 1.0-1000 |
-| `guardrail_gain` | f64 | The gain applied to both the cwnd target and the pacing rate when the queue-delay/ECN guardrail fires, range 0.0-1.0. `0.0` = guardrail slow-down not enabled (the guardrail only cancels acceleration, and the gain returns to the neutral 1.0); `(0.0, 1.0)` = actively slow down to that fraction of the measured bandwidth |
+| `guardrail_gain` | f64 | The gain applied to both the cwnd target and the pacing rate when the queue-delay/ECN guardrail fires, range 0.0-1.0. Both 0 and 1 cancel acceleration. A gain strictly between them also permits a temporary cwnd ceiling when queueing exceeds twice the threshold and two measured rounds show a large drop in delivery (`docs/03-design.md` section 6) |
 
 The floating-point fields in this section and the next must all be finite numbers: TOML can write `nan` and `inf`,
 which on the BPF side become 0 and the u32 maximum respectively, and in the status JSON become a `null` that no reader
@@ -441,7 +441,7 @@ small gain.
 
 | Field | Type | Description |
 |---|---|---|
-| `loss_inflation_max_ratio` | f64 | Cap on the compensation for the measured loss rate, range 0.0-0.5. The cwnd/pacing targets are scaled up by `1/(1-measured loss rate)` to offset the underestimate of the "acknowledged rate" that loss causes, and this field caps that scale factor; `0.0` = no compensation, the factor is always 1.0 |
+| `loss_inflation_max_ratio` | f64 | Cap on the compensation for the measured loss rate, range 0.0-0.5. The cwnd/pacing targets are scaled up by `1/(1-measured loss rate)` to offset the underestimate of the "acknowledged rate" that loss causes, and this field caps that scale factor; `0.0` = no compensation, the factor is always 1.0. With M2 on in CRUISE, the excess above 1.0 is withdrawn in 16 steps. A measured round below 95% of either the previous or the updated estimate, or an estimate increase above 5%, restores the full factor. With `bw_window_rtts = 1`, any drop below the previous estimate also restores it (`docs/03-design.md` section 7) |
 
 ### 6.4 `[rack_tuning]` (M1 tier-1, global sysctl defaults)
 
