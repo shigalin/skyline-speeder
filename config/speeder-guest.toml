@@ -39,7 +39,7 @@ startup_plateau_rtts = 10
 startup_growth_ratio = 0.20
 startup_gain = 3.0
 cruise_inflight_gain = 3.0
-cruise_pacing_gain = 1.25
+cruise_pacing_gain = 1.10
 # See config/speeder.toml's comment: queue-delay/ECN guardrail cut.
 guardrail_gain = 0.8
 

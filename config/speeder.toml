@@ -70,11 +70,11 @@ min_cwnd_packets = 32
 # state. See the comment at the top of bpf/include/skyline_abi.h and
 # docs/03-design.md.
 #
-# The defaults below come from alternating A/B tuning on a production deployment
+# The defaults below build on alternating A/B tuning on a production deployment
 # (many concurrent connections, base RTT about 100-150 ms, loss mostly from
-# congestion rather than purely random), not from the test-bed matrix;
-# docs/04-performance-report.md measured the coefficients from before that
-# tuning (its section 3.4). Where a link really has 10%-20% purely random loss,
+# congestion). See docs/03-design.md section 12 for subsequent changes.
+# docs/04-performance-report.md measured the earlier coefficients in section 3.4.
+# Where a link really has 10%-20% purely random loss,
 # use the "high random loss" preset in docs/usage.md.
 [adaptive_cwnd]
 # A short minimum-RTT window can absorb a standing queue into the
@@ -113,14 +113,10 @@ startup_gain = 3.0
 # (not enough window headroom, so after a loss waiting for the timeout was more
 # often the only way left); going up to 4.0 showed no further gain.
 cruise_inflight_gain = 3.0
-# The pacing-rate gain of SKYLINE_MODE_CRUISE -- the rate limit actually in
-# force while M4 is on. CRUISE has no periodic pacing boost. A gain above
-# 1.0 gives the bandwidth estimate room to grow during normal operation;
-# too low a gain and the estimate climbs slowly. 1.25 was chosen together with
-# the tightened loss compensation and guardrail: raising it alone, without
-# tightening those two, only adds retransmissions and buys no speed, and going
-# higher (1.4) is the same.
-cruise_pacing_gain = 1.25
+# CRUISE has no periodic pacing boost. With M4 on, 1.10 leaves 10% above
+# the bandwidth estimate before loss compensation and the guardrail.
+# A smaller margin can slow growth when more capacity becomes available.
+cruise_pacing_gain = 1.10
 # The gain applied to both the cwnd target and the pacing rate when the
 # queue-delay/ECN guardrail trips -- the one real congestion signal Skyline
 # Speeder still accepts, so tripping it should not merely "stop accelerating"

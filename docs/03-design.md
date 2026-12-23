@@ -484,10 +484,10 @@ no sample into the filter, and `bw_bps` stays as it was; before 0.5.1 such a rou
 `startup_growth_ratio`". A long-lived connection carrying small responses with idle time in between (keep-alive,
 HTTP/2, a proxy's multiplexed tunnel) has one or two such rounds per response, so a few small responses were enough
 to fill `startup_plateau_rtts`, and the flow entered CRUISE with the estimate measured from its first burst -- that
-burst was often still limited by the client's not-yet-grown receive window, so the estimate was low -- and from then
-on every burst was sent at `cruise_pacing_gain` times that estimate -- CRUISE can climb by at most that factor (1.25
-by default) per round, and a burst shorter than one RTT is application-limited from start to finish and cannot refresh
-the estimate. These rounds no longer advance or reset the growth check. The guardrail still applies the separate
+burst was often still limited by the client's receive window, so the initial estimate was low. CRUISE paces
+at `cruise_pacing_gain` times that estimate (1.10 by default) before loss compensation and the guardrail.
+A burst shorter than one RTT can be application-limited throughout and cannot refresh the estimate.
+These rounds no longer advance or reset the growth check. The guardrail still applies the separate
 exit rules above. The kernel's BBR also skips application-limited rounds in its growth check
 (`bbr_check_full_bw_reached()`).
 
@@ -781,7 +781,7 @@ as aggregate counts.
 
 ## 12. Rationale for the coefficient choices
 
-**There are two generations of factory defaults, backed by different evidence; do not read them together.**
+**The test-bed results and the production tuning below used different coefficients.**
 
 The first generation (the `skyline-best` measured in `docs/04-performance-report.md`, now the "high random loss"
 preset in `docs/usage.md`) was chosen on the test bed's target-environment grid: `cruise_inflight_gain` 2.0 /
@@ -789,7 +789,7 @@ preset in `docs/usage.md`) was chosen on the test bed's target-environment grid:
 of at most 2.0 times) covers the upper bound of 10%-20% random loss with headroom for retransmission overhead, and the
 guardrail is 100ms / 1.0 times the base RTT. Its premise is section 1's "loss carries no congestion information".
 
-The second generation (the current defaults) comes from tuning by alternating controlled comparisons on a production
+The second generation came from tuning by alternating controlled comparisons on a production
 deployment: many concurrent connections, a base RTT of about 100-150ms, and loss coming mainly from a saturated
 bottleneck rather than random loss -- the first generation's premise does not hold there. The changes fall into two
 groups that work together:
@@ -812,10 +812,14 @@ The defaults have changed in two more places since then, outside this tuning: `m
 same floor also applies to the branch with no bandwidth estimate yet after an RTO, section 6), and first-flight
 redundancy on by default (0.4.0, `first_kib` 64, `delay_ms` 10, section 9).
 
-The two groups must be used together: opening up the throttle without tightening the brakes increased retransmissions
-without buying any speed; raising `cruise_pacing_gain` further (1.4) did the same; returning `cruise_inflight_gain` to
-2.0 noticeably increased RTO timeouts. Further tuning one parameter at a time around the current defaults found no
-value that was consistently better.
+In those comparisons, raising the gains without tightening the guardrail and loss compensation increased
+retransmissions without improving throughput. Raising `cruise_pacing_gain` further to 1.4 had the same effect.
+Returning `cruise_inflight_gain` to 2.0 increased RTO timeouts.
+
+The current default for `cruise_pacing_gain` is 1.10. This leaves 10% headroom above the bandwidth estimate
+before loss compensation and the guardrail. A smaller margin limits excess sending but can slow the rise of
+the estimate when capacity increases. The CRUISE window gain remains 3.0 and the loss compensation limit
+remains 0.10. The temporary 1.25 window gain cap after an RTT rebase (section 6) is independent of pacing.
 
 This generation has **not** been rerun on the test-bed matrix, and the numbers in `docs/04-performance-report.md` do
 not apply to it; under this repository's performance-claim discipline, no specific production numbers are given here.

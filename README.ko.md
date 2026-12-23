@@ -77,11 +77,11 @@ cd skyline-speeder
 sudo ./install.sh --check      # 사전 점검만 수행, 시스템은 변경하지 않음
 sudo ./install.sh              # 공개 릴리스 설치 (릴리스를 실행할 수 없는 환경에서만 빌드)
 sudo ./install.sh --source     # 현재 소스 트리를 빌드해서 설치
-sudo ./install.sh --release v0.6.1   # 지정한 공개 릴리스 설치, 불가능하면 중단
+sudo ./install.sh --release v0.6.2   # 지정한 공개 릴리스 설치, 불가능하면 중단
 sudo ./install.sh --uninstall --restore-pre-install   # 제거 후 설치 전의 혼잡 제어와 qdisc로 되돌림
 ```
 
-업그레이드할 때는 설치 스크립트를 다시 실행하면 됩니다. 진행 중인 흐름을 최대 60초 동안 드레인한 뒤 `skyline_cc`를 다시 적용합니다.
+업그레이드할 때는 설치 스크립트를 다시 실행하면 됩니다. 진행 중인 흐름을 최대 60초 동안 드레인한 뒤 `skyline_cc`를 다시 적용합니다. 새로 설치할 때 기본값은 `cruise_pacing_gain = 1.10`입니다. 업그레이드하면 설정 파일의 기존 값이 유지됩니다.
 
 **일상 운영:**
 

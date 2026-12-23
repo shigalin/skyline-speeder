@@ -174,7 +174,7 @@ enum Command {
         #[arg(long, default_value_t = 3.0, value_parser = finite)]
         cruise_inflight_gain: f64,
         /// SKYLINE_MODE_CRUISE's pacing-rate gain.
-        #[arg(long, default_value_t = 1.25, value_parser = finite)]
+        #[arg(long, default_value_t = 1.10, value_parser = finite)]
         cruise_pacing_gain: f64,
         /// Gain applied to both cwnd and pacing for the rest of a round in
         /// which the queue-delay/ECN guardrail trips. 0.0 keeps the
@@ -756,8 +756,17 @@ mod tests {
         let Request::SetModuleConfig { config: from_cli } = request(arguments.command) else {
             panic!("set-module-config did not build a SetModuleConfig request");
         };
-        let shipped = SkylineConfig::load("../../config/speeder.toml").expect("load config");
-        assert_eq!(from_cli, ModuleTuningConfig::from_config(&shipped));
+        for path in [
+            "../../config/speeder.toml",
+            "../../config/speeder-guest.toml",
+        ] {
+            let shipped = SkylineConfig::load(path).expect("load config");
+            assert_eq!(
+                from_cli,
+                ModuleTuningConfig::from_config(&shipped),
+                "{path}"
+            );
+        }
     }
 
     #[test]

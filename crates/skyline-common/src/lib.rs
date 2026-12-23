@@ -1763,7 +1763,7 @@ mod tests {
         // modules -- see config/speeder.toml's enabled_modules comment.
         assert!(config.feature_mask().contains(FeatureMask::EARLY_LOSS));
         // See config/speeder.toml's comment for the default coefficients.
-        assert_eq!(config.kernel_config().cruise_pacing_permille, 1250);
+        assert_eq!(config.kernel_config().cruise_pacing_permille, 1100);
     }
 
     #[test]

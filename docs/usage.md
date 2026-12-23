@@ -123,12 +123,12 @@ sudo ssctl enable --all-off
 > ```
 >
 > **The right way**: first check the current values with `ssctl flows` (the PARAMETERS IN FORCE section), then pass **every** parameter you want to keep, all together.
-> If you have never changed the config file, the built-in defaults happen to match the shipped values, so passing just one is safe.
+> On a fresh install, the built-in defaults match the shipped file. Upgrades keep the existing configuration.
+> For example, a file with `cruise_pacing_gain = 1.25` keeps that value even if the new CLI defaults to 1.10.
 >
-> The exception: a host upgraded from 0.3.x or earlier that kept its original config file. The installer does not overwrite an existing
-> `/etc/skyline-speeder/speeder.toml`, so it still holds the defaults of that time (0.1.0 installed the ④ high random loss preset below,
-> and 0.2.0 and 0.3.x installed a `min_cwnd_packets` of 4), which differ from the newer `ssctl`'s built-in defaults. On such a host, passing a single
-> parameter replaces all the others with the new defaults as well, while `reset-module-config` goes back to the old values in the config file.
+> A host that kept its 0.1.0 configuration still uses the high random loss preset. Files from 0.2.0 or
+> 0.3.x may also have a `min_cwnd_packets` of 4. Leaving it out of
+> `set-module-config` selects the CLI default of 32.
 
 To go back to the settings in the config file (on a freshly installed host, the shipped settings), at any time:
 
@@ -143,7 +143,7 @@ sudo ssctl reset-module-config
 | Parameter | What it controls | Raising it | Lowering it | Default |
 |---|---|---|---|---:|
 | `--cruise-inflight-gain` | **The most it may send beyond the theoretical value in the steady phase** | Holds up better under heavy loss | Cannot get data out under heavy loss | `3.0` |
-| `--cruise-pacing-gain` | **The steady-phase sending rate as a multiple of the estimated bandwidth** | More aggressive; may build a queue | More conservative; lower throughput | `1.25` |
+| `--cruise-pacing-gain` | **The steady-phase sending rate as a multiple of the estimated bandwidth** | More aggressive; may build a queue | More conservative; lower throughput | `1.10` |
 | `--guardrail-gain` | **What fraction of the rate to drop to when real congestion is detected** (self-protection) | Cuts less; more aggressive | Cuts harder; safer | `0.8` |
 | `--loss-inflation-max-ratio` | **The highest loss rate it compensates for** (up to 11% more at 0.10, twice as much at 0.5). With adaptive cwnd in CRUISE the boost tapers while delivery holds up | More compensation on random-loss links; on a congested bottleneck, the more it loses the more it sends | Less compensation; less likely to overload the link by itself | `0.10` |
 | `--max-queue-delay-ms` | **How many milliseconds of queueing delay count as congestion** | Slows down later; higher latency | Slows down sooner; lower latency | `70` |
@@ -173,10 +173,16 @@ sudo ssctl set-module-config \
   --guardrail-gain 0.7 --loss-inflation-max-ratio 0.10
 ```
 
-**② The default preset — the shipped settings** (equivalent to `ssctl reset-module-config`; on a host upgraded from 0.3.x or earlier that kept its original config file, that goes back to the old configuration, which for 0.1.0 is ④. To switch to the new default preset, run `sudo ssctl set-module-config` with no parameters at all, which sends exactly the newer built-in defaults; to keep it across restarts, also edit the config file, see "Keeping a preset across restarts")
+**② The default preset**
+
+On a fresh install the configuration file and the CLI both use `cruise_pacing_gain = 1.10`.
+On an upgraded host, `sudo ssctl reset-module-config` restores the values the daemon loaded at startup,
+including any older pacing gain. To apply all 17 built-in defaults to the running daemon, use the following
+command. To keep them across restarts, update the configuration file as described in "Keeping a preset
+across restarts".
 
 ```bash
-sudo ssctl reset-module-config
+sudo ssctl set-module-config
 ```
 
 **③ The aggressive preset — throughput first** (large file downloads, video distribution, lines confirmed to have random loss)
@@ -196,7 +202,7 @@ What the aggressive preset changes relative to the default preset:
 
 | Parameter | Default | Aggressive | Effect |
 |---|---:|---:|---|
-| `cruise-pacing-gain` | 1.25 | **1.3** | Sends at 1.3 × the bandwidth estimate in the steady phase |
+| `cruise-pacing-gain` | 1.10 | **1.3** | Sends at 1.3 × the bandwidth estimate in the steady phase |
 | `cruise-inflight-gain` | 3.0 | 3.0 | Same as the default preset |
 | `startup-gain` | 3.0 | **4.0** | Ramps up harder at the start |
 | `startup-growth-ratio` | 0.20 | **0.15** | Bandwidth counts as having peaked only when it grows less than 15% per round, so STARTUP ends later |
@@ -308,7 +314,7 @@ sudo ssctl set-module-config \
   --initial-cwnd-packets 100 --min-cwnd-packets 32 \
   --min-rtt-window-s 30 --bw-window-rtts 12 \
   --startup-plateau-rtts 10 --startup-growth-ratio 0.20 --startup-gain 3.0 \
-  --cruise-inflight-gain 3.0 --cruise-pacing-gain 1.25 \
+  --cruise-inflight-gain 3.0 --cruise-pacing-gain 1.10 \
   --guardrail-gain 0.9 \
   --loss-inflation-max-ratio 0.10
 
@@ -671,15 +677,12 @@ version from before the change. The current default and conservative presets hav
 
 **The aggressive preset had 2.7 times the RTO timeouts of the default preset**, the highest in all three rounds of testing. RTO timeouts are the direct source of stalls.
 
-**What to do: go back to the default preset first** (on a host upgraded from 0.3.x or earlier that kept its original config file, `reset-module-config` goes back to that old configuration;
-to get the new default preset, use `sudo ssctl set-module-config` with no parameters at all instead; see ②)
-
-```bash
-sudo ssctl reset-module-config
-```
+**Start with the default preset.** To apply all 17 built-in defaults, including the 1.10 pacing gain, run
+`sudo ssctl set-module-config` without arguments. To restore the settings the daemon read at startup, use
+`sudo ssctl reset-module-config` instead. See preset ② above.
 
 If you still want more speed, **leave `guardrail-gain` alone** (that is the self-protection switch),
-and only raise `cruise-pacing-gain` in small steps (1.25 → 1.3 → 1.35), running the script above at each step to watch the number of RTO timeouts;
+and only raise `cruise-pacing-gain` in small steps (1.10 → 1.15 → 1.20), running the script above at each step to watch the number of RTO timeouts;
 if it rises noticeably, step back.
 
 ### Step 3: limit how long a dead connection hangs
@@ -703,7 +706,7 @@ from a brief network hiccup; with many mobile users, going below 6 is not recomm
 ## 9. How to back out when something goes wrong
 
 ```bash
-# 1. Parameters in a mess -> restore the parameters from the config file (on a host upgraded from 0.3.x or earlier that kept its original config, these are the defaults of that time)
+# 1. Restore the values the daemon loaded from the configuration file at startup
 sudo ssctl reset-module-config
 
 # 2. Stop accelerating for now (existing connections finish on their own; nothing is cut off)

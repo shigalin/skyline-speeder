@@ -428,7 +428,7 @@ the file have no effect; when downgrading to 0.5.0 or newer, first remove the ke
 | `startup_growth_ratio` | f64 | Growth below this ratio counts as a plateau, range 0.0-1.0 |
 | `startup_gain` | f64 | The single gain in STARTUP, applied to both the cwnd target and the pacing rate, range 1.0-1000 |
 | `cruise_inflight_gain` | f64 | The cwnd-target gain in CRUISE, range 1.0-1000 -- deliberately looser than `cruise_pacing_gain`: cwnd only needs not to be the limiting factor, and the real rate limiter is pacing. After the base RTT rises under an active slowdown, the unclamped window gain is temporarily capped at 1.25 before loss compensation |
-| `cruise_pacing_gain` | f64 | The pacing-rate gain in CRUISE (the rate limit actually in effect when M4 is on), range 1.0-1000 |
+| `cruise_pacing_gain` | f64 | The pacing-rate gain in CRUISE when M4 is on, range 1.0-1000. The default is 1.10 times estimated bandwidth before loss compensation and the guardrail |
 | `guardrail_gain` | f64 | The gain applied to both the cwnd target and the pacing rate when the queue-delay/ECN guardrail fires, range 0.0-1.0. Both 0 and 1 cancel acceleration. A gain strictly between them also permits a temporary cwnd ceiling when queueing persists and delivery drops sharply. At up to twice the delay threshold the trial requires a drop across the whole filter and can cut cwnd by at most 12.5%. A recovery probe lifts only the extra ceiling and requires two measured rounds to confirm the delivery gain (`docs/03-design.md` section 6) |
 
 The floating-point fields in this section and the next must all be finite numbers: TOML can write `nan` and `inf`,

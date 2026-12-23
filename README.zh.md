@@ -77,11 +77,11 @@ cd skyline-speeder
 sudo ./install.sh --check      # 只做预检，不改动系统
 sudo ./install.sh              # 安装发布版（本机跑不了时才从源码构建）
 sudo ./install.sh --source     # 用当前源码构建
-sudo ./install.sh --release v0.6.1   # 安装指定的发布版，装不了就中止
+sudo ./install.sh --release v0.6.2   # 安装指定的发布版，装不了就中止
 sudo ./install.sh --uninstall --restore-pre-install   # 卸载，并恢复安装前的拥塞控制和 qdisc
 ```
 
-升级只需再跑一次安装脚本：它会先让现有连接排空（最多等 60 秒），再重新挂载 `skyline_cc`。
+升级只需再跑一次安装脚本：它会先让现有连接排空（最多等 60 秒），再重新挂载 `skyline_cc`。 全新安装时，巡航发送增益默认为 `cruise_pacing_gain = 1.10`。升级会保留配置文件中的原值。
 
 **日常操作：**
 

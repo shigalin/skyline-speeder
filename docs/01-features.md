@@ -26,7 +26,7 @@ and runs its `install.sh`.
 >
 > ```bash
 > curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --source           # build from source on this host
-> curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --ref v0.6.1 --release v0.6.1   # pin both the installer and the prebuilt package
+> curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --ref v0.6.2 --release v0.6.2   # pin both the installer and the prebuilt package
 > ```
 >
 > Installers up to and including v0.4.0 built from source by default and needed `--prebuilt` for the release; the one-line install runs the installer of the latest release, so it has the new default already (`--ref main` takes the one on `main`). `--prebuilt` still works and now means "the release or nothing": on a host that cannot run it, it stops instead of building.
@@ -146,7 +146,7 @@ Seventeen parameters change online with `ssctl set-module-config`, no restart. E
 
 | `ssctl flows` line | Flags, with defaults | What they set |
 |---|---|---|
-| pacing rate | `--cruise-pacing-gain 1.25` `--startup-gain 3.0` `--max-pacing-mbps 1200` | The sending rate as a multiple of measured bandwidth in CRUISE and in STARTUP (the STARTUP gain applies to the window too), and a cap per connection in Mbit/s |
+| pacing rate | `--cruise-pacing-gain 1.10` `--startup-gain 3.0` `--max-pacing-mbps 1200` | The sending rate as a multiple of measured bandwidth in CRUISE and in STARTUP (the STARTUP gain applies to the window too), and a cap per connection in Mbit/s |
 | congestion window | `--initial-cwnd-packets 100` `--min-cwnd-packets 32` `--max-cwnd-packets 50000` `--cruise-inflight-gain 3.0` | The initial window (0 keeps the kernel's own), the window's floor and ceiling in packets, and how much may be in flight in CRUISE, as a multiple of bandwidth × base RTT |
 | queue guardrail | `--max-queue-delay-ms 70` `--max-queue-delay-ratio 0.6` `--guardrail-gain 0.8` | Queueing delay above the larger of 70 ms and 0.6 × base RTT, or a fresh ECN CE mark, sets the gain to 0.8. Persistent queueing with low delivery can temporarily limit the window. Recovery probes raise the window slightly and lift the extra limit only if delivery improves for two consecutive measured rounds. Gains of 0 and 1 only cancel the boost |
 | loss compensation | `--loss-inflation-max-ratio 0.10` | The highest loss rate compensated for (0-0.5): rate × 1 / (1 − p), so at most × 1.11 by default. With adaptive cwnd in CRUISE, compensation tapers off and returns in full if delivery falls below 95% of either the previous or the updated estimate, or if the estimate grows by more than 5%. With a one-round window, any drop below the previous estimate restores compensation |

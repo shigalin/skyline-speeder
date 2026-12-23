@@ -803,12 +803,11 @@ ssctl set-module-config --cruise-pacing-gain 1.3     # M2/M3/M4 coefficients and
 ssctl reset-module-config                            # back to the values in the configuration file
 ```
 
-- `set-module-config` is an **absolute overwrite**: every call sends all 17 coefficients, and those not given
-  on the command line take `ssctl`'s built-in defaults, not the values in the configuration file (the two are
-  the same on a fresh install; they differ on a host upgraded from 0.3.x or earlier that kept its old
-  configuration). The same goes for `--disable-prr-pacing` and `--disable-auto-pacing`: leaving them out means
-  on. If any one parameter is out of bounds, the whole command is rejected and the configuration in force stays
-  unchanged.
+- `set-module-config` sends all 17 coefficients. Omitted flags take `ssctl`'s built-in defaults, which match
+  the template on a fresh install. For example, the CLI supplies `cruise_pacing_gain = 1.10` even on an
+  upgraded host whose configuration file still specifies 1.25. Use `reset-module-config` to restore the
+  values loaded at startup. Omitting `--disable-prr-pacing` and `--disable-auto-pacing` enables both features.
+  If any parameter is out of bounds, the whole command is rejected and the configuration stays unchanged.
 - New coefficients are written into the configuration slot not currently pointed to, and then the
   configuration sequence number is pointed at it; each connection copies it into its own state at an RTT
   boundary and from then on reads only its own copy, so what it reads within one round is never a mix of old
