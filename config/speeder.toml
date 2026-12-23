@@ -89,7 +89,9 @@ min_rtt_window_s = 30
 # window of about 12 RTT that the production tuning chose as 6 rounds of about
 # two RTT each (before ABI 9). 1..=20. The guardrail can cut an old peak
 # early. A round limited by the previous clamp protects the estimate from
-# both that cut and normal window expiry.
+# both that cut and normal window expiry while the clamp remains active.
+# If the base RTT rises during a clamp, only the current flight and up to
+# three recent measured rounds can support the old estimate.
 bw_window_rtts = 12
 # STARTUP exit: this many consecutive rounds of bandwidth growth below
 # startup_growth_ratio. Only rounds that put a sample into the bandwidth filter
@@ -126,8 +128,9 @@ cruise_pacing_gain = 1.25
 # bandwidth, a starting value still to be validated by small experiments, not a
 # value proven optimal; 0.0 means only cancel the acceleration without slowing
 # down (gain back to 1.0). A gain strictly between 0 and 1 also allows
-# a temporary cwnd ceiling if a severe queue persists and two measured
-# rounds indicate a large drop in delivery. While that ceiling is held,
+# a temporary cwnd ceiling if a queue persists and delivery drops sharply.
+# For moderate queueing the trial runs when the last sample supporting
+# half the estimate expires and can cut cwnd by at most 12.5%. While the ceiling is held,
 # small window increases check for recovery without raising the pacing
 # gain. See docs/03-design.md section 6.
 guardrail_gain = 0.8

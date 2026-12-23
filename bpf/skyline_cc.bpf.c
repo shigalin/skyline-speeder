@@ -520,7 +520,8 @@ enum skyline_clamp {
  */
 static __always_inline __u32 skyline_queue_clamp(struct tcp_sock *tp,
                                               struct skyline_flow_state *flow,
-                                              __u64 threshold, bool severe)
+                                              __u64 threshold, bool severe,
+                                              __u64 measured_peak)
 {
     __u32 state = flow->queue_clamped;
     __u64 high, low, rtt, packets;
@@ -560,21 +561,32 @@ static __always_inline __u32 skyline_queue_clamp(struct tcp_sock *tp,
     }
     if (state == SKYLINE_DRAIN_RELEASE || state == SKYLINE_DRAIN_DONE)
         return severe ? SKYLINE_DRAIN_DONE : SKYLINE_DRAIN_REOPEN;
-    if (!state || !severe)
+    if (!state || (!severe && !measured_peak))
         return SKYLINE_CLAMP_NORMAL;
 
     high = max_t(__u64, flow->bw_samples[0], flow->bw_samples[1]);
     low = min_t(__u64, flow->bw_samples[0], flow->bw_samples[1]);
     if (high * 2 >= flow->prior_round_bw_bps || low * 5 < high * 4)
         return SKYLINE_CLAMP_NORMAL;
-    rtt = skyline_base_rtt_us(flow) + threshold * 9 / 5;
+    /* Even a moderate queue can be sustained by an old peak. Only try a
+     * smaller window once the entire filter delivers less than half of
+     * that estimate. Stay just above the guardrail and limit the trial
+     * to a one-eighth cut in case the longer RTT is intrinsic to the path.
+     */
+    if (!severe) {
+        high = max_t(__u64, measured_peak, flow->round_rate_bps);
+        if (high * 2 >= flow->prior_round_bw_bps)
+            return SKYLINE_CLAMP_NORMAL;
+    }
+    rtt = skyline_base_rtt_us(flow) + (severe ? threshold * 9 / 5 : threshold * 23 / 20);
     /* Use kB/s and microseconds so both factors fit in 32 bits. A variable
      * overflow test lowers to a 128-bit multiply the BPF target cannot emit.
      */
     if (rtt > 0xffffffffU || high / 8000ULL > 0xffffffffU)
         return SKYLINE_CLAMP_NORMAL;
     packets = (high / 8000ULL) * rtt / 1000U / max_t(__u32, tp->mss_cache, 1U);
-    if (!packets || packets >= tp->snd_cwnd)
+    if (!packets || packets >= tp->snd_cwnd ||
+        (!severe && packets * 8 < (__u64)tp->snd_cwnd * 7))
         return SKYLINE_CLAMP_NORMAL;
     flow->drain_cwnd = packets;
     return SKYLINE_DRAIN_START;
@@ -615,6 +627,28 @@ static __always_inline bool skyline_clamp_limited(struct tcp_sock *tp,
         limit = min_t(__u64, limit, window_bps);
     }
     return flow->round_rate_bps * 4ULL >= limit * 3ULL;
+}
+
+/* A protected peak belongs to the old RTT baseline. If the baseline ages
+ * upward, the guardrail can clear even though the queue is still full.
+ * Retire the protection on that ACK, before the larger RTT enters BDP.
+ * Keep the current flight and recent measurements, including for a rebase
+ * between round boundaries. Older slots must not bring the peak back.
+ */
+static __always_inline void skyline_rebase_bandwidth(struct skyline_flow_state *flow)
+{
+    __u64 peak = flow->round_rate_bps;
+
+#pragma unroll
+    for (int i = 0; i < SKYLINE_BW_RECENT_ROUNDS; i++) {
+        if ((__u32)i < flow->config.bw_window_rtts && flow->bw_samples[i] > peak)
+            peak = flow->bw_samples[i];
+    }
+#pragma unroll
+    for (int i = SKYLINE_BW_RECENT_ROUNDS; i < SKYLINE_BW_SAMPLES; i++)
+        flow->bw_samples[i] = 0;
+    flow->bw_bps = min_t(__u64, flow->bw_bps, peak);
+    flow->prior_round_bw_bps = min_t(__u64, flow->prior_round_bw_bps, peak);
 }
 
 /* Drops a peak the path no longer delivers, instead of waiting for it to
@@ -738,11 +772,15 @@ static __always_inline bool skyline_update_model(struct sock *sk,
                                              struct skyline_metrics *metric)
 {
     __u64 now_us = bpf_ktime_get_ns() / 1000ULL;
+    __u64 prior_base = skyline_base_rtt_us(flow);
+    __u64 measured_peak = 0;
+    __u32 window = min_t(__u32, config->bw_window_rtts, SKYLINE_BW_SAMPLES);
     bool new_round = skyline_new_round(tp, flow, sample);
     /* Whether the round that just ended took a sample into the filter --
      * see the STARTUP plateau check below. */
     bool measured_round = false;
     bool clamp_limited = false;
+    bool peak_expiring = false;
 
     if (sample->rtt_us > 0 &&
         (!flow->min_rtt_us || (__u64)sample->rtt_us < flow->min_rtt_us ||
@@ -764,25 +802,36 @@ static __always_inline bool skyline_update_model(struct sock *sk,
         }
     }
 
-    if (new_round && flow->round_rate_bps) {
-        __u32 window = min_t(__u32, config->bw_window_rtts, SKYLINE_BW_SAMPLES);
-        __u64 maximum;
+    if (flow->queue_clamped && prior_base && skyline_base_rtt_us(flow) > prior_base)
+        skyline_rebase_bandwidth(flow);
 
+    if (new_round && flow->round_rate_bps) {
         clamp_limited = skyline_clamp_limited(tp, flow, config);
-        maximum = clamp_limited ? flow->prior_round_bw_bps : 0;
+        /* Only test moderate queueing as the last sample supporting at
+         * least half the estimate ages out. A longer path alone can
+         * otherwise trigger the same trial again after every recovery.
+         */
+        if (clamp_limited && window)
+            peak_expiring = flow->bw_samples[window - 1] * 2 >= flow->prior_round_bw_bps;
 #pragma unroll
         for (int offset = SKYLINE_BW_SAMPLES - 1; offset > 0; offset--)
             flow->bw_samples[offset] = flow->bw_samples[offset - 1];
         flow->bw_samples[0] = flow->round_rate_bps;
         flow->round_rate_bps = 0;
         measured_round = true;
+    }
+    /* Keep the measured peak separate from the protected floor. Even an
+     * unmeasured round can end the clamp, without advancing the filter.
+     */
+    if (new_round && (measured_round || flow->queue_clamped)) {
 #pragma unroll
         for (int offset = 0; offset < SKYLINE_BW_SAMPLES; offset++) {
             if ((__u32)offset < window &&
-                flow->bw_samples[offset] > maximum)
-                maximum = flow->bw_samples[offset];
+                flow->bw_samples[offset] > measured_peak)
+                measured_peak = flow->bw_samples[offset];
         }
-        flow->bw_bps = maximum;
+        if (measured_round)
+            flow->bw_bps = measured_peak;
     }
     /* An empty filter is not seeded from a retransmission. Its sample counts
      * what was delivered between the resend and its ACK, and for the first
@@ -848,11 +897,21 @@ static __always_inline bool skyline_update_model(struct sock *sk,
          * CE alone calls for the ordinary clamp.
          */
         if (can_drain)
-            flow->queue_clamped = skyline_queue_clamp(tp, flow, max_queue_delay, severe);
+            flow->queue_clamped = skyline_queue_clamp(tp, flow, max_queue_delay, severe,
+                                                      peak_expiring ? measured_peak : 0);
         else if (queued || fresh_ce)
             flow->queue_clamped = SKYLINE_CLAMP_NORMAL;
         else
             flow->queue_clamped = SKYLINE_CLAMP_OFF;
+        /* The floor only compensates for our own clamp. Once it clears,
+         * use actual delivery, including a faster boundary ACK. Otherwise
+         * CRUISE applies its full gain to a peak already out of the window.
+         */
+        if (was_clamped && !flow->queue_clamped)
+            flow->bw_bps = max_t(__u64, measured_peak, flow->round_rate_bps);
+        else if (clamp_limited)
+            flow->bw_bps = max_t(__u64, flow->bw_bps, flow->prior_round_bw_bps);
+
         if (metric)
             metric->guardrail_rounds++;
         if (flow->queue_clamped) {
@@ -1178,9 +1237,11 @@ static __always_inline void skyline_set_cwnd_target(struct tcp_sock *tp,
 
         /* Test for headroom without raising pacing or exceeding the
          * ordinary clamped target. Keep the saved window unchanged.
+         * OBSERVE requires strictly more than 2% growth. One extra packet
+         * cannot clear that bar at a fixed RTT for caps of 50..63.
          */
         if (flow->queue_clamped >= SKYLINE_DRAIN_PROBE)
-            cap += cap / 32;
+            cap += max_t(__u64, cap / 32, cap / 50 + 1);
         target = min_t(__u64, target, cap);
     }
     tp->snd_cwnd = target;

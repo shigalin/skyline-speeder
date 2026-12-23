@@ -282,7 +282,7 @@ sudo systemctl restart skyline-speederd.service    # the attach unit restarts al
 |---|---|---|
 | `--bw-window-rtts` | **1 – 20** | Default 12. The guardrail can cut stale peaks early or hold the estimate if the previous clamp limited delivery. At 1, any drop in measured delivery below the previous estimate restores full loss compensation in CRUISE |
 | `--loss-inflation-max-ratio` | **0 – 0.5** | Default 0.10; 0.5 is the cap hard-coded on the BPF side (500‰) |
-| `--guardrail-gain` | 0 – 1.0 | 0 and 1 both cancel the boost. Values in between reduce pacing and allow a temporary window limit if queueing is severe and delivery falls sharply |
+| `--guardrail-gain` | 0 – 1.0 | 0 and 1 both cancel the boost. Values in between reduce pacing and allow a temporary window limit if queueing persists and delivery falls sharply |
 | `--startup-growth-ratio` | 0 – 1.0 | |
 | `--startup-gain` / `--cruise-*-gain` | **1.0 – 1000** | The larger it is, the more easily a queue builds. The cap was added in 0.5.2: beyond it, the kernel side's 32-bit multiplication of the gain by the loss compensation wraps around to a very small value |
 | `--max-cwnd-packets` | ≥ 4 | |

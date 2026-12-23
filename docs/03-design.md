@@ -326,17 +326,22 @@ Guardrail threshold = `max(max_queue_delay_ms, base RTT × max_queue_delay_ratio
 automatically on high-RTT links (the same queueing delay is a smaller fraction of the base RTT); with
 `max_queue_delay_ratio=0` it reduces to the fixed absolute value alone.
 
-**Draining a severe queue**. When capacity falls, a long queue can make the flow appear limited by its own
+**Draining a persistent queue**. When capacity falls, a long queue can make the flow appear limited by its own
 window. Retaining the old bandwidth estimate then keeps the queue full. With an active slowdown, M2 can test
 a smaller window without lowering the bandwidth estimate or changing the pacing gain.
 
-1. The preceding round was clamped, delay is above twice the queue threshold, and the latest two measured
-   peaks are both below half the previous estimate. The lower peak must reach at least 80% of the higher one
-   to exclude a partial flight during a rate change.
-2. The higher peak multiplied by `base RTT + 1.8 × queue threshold` gives a window budget, converted to
-   packets. M2 tries this ceiling only if it is positive and below the current cwnd. It stays fixed for three
-   measured rounds so that a reduced flight cannot successively shrink its own budget. The configured window
-   floor and ceiling still apply.
+1. The preceding round was clamped, delay is above the queue threshold, and the latest two measured peaks
+   are both below half the previous estimate. The lower peak must reach at least 80% of the higher one to
+   exclude a partial flight during a rate change.
+2. The trial ceiling depends on how much delay is present. Above twice the threshold, M2 uses the higher of
+   the two peaks multiplied by `base RTT + 1.8 × queue threshold`. At lower delays M2 requires the previous
+   clamp to explain the low delivery (see below). It tests only when the last sample supporting at least half
+   the previous estimate leaves the window and the new window, including the boundary sample, falls below
+   that level. This avoids repeating the trial on a path with a longer RTT. It uses the window's peak multiplied by
+   `base RTT + 1.15 × queue threshold` and skips the trial if it would cut cwnd by more than 12.5%. This limits
+   the cost when the path itself has become longer. Both budgets are converted to packets. M2 tries only a
+   positive ceiling below the current cwnd and keeps it fixed for three measured rounds. The configured
+   window floor and ceiling still apply.
 3. If queueing remains above the ordinary threshold but falls to at most twice that threshold, M2 holds the
    ceiling and checks for recovery as described below. If delay is still severe after the trial, the ordinary
    clamp resumes. Another trial can start only after the severe delay subsides. An unmeasured round or a CE
@@ -349,9 +354,11 @@ The nonzero values of `queue_clamped` track these steps. The cap shares storage 
 its RTT stays high. A fixed ceiling then limits both the amount sent and what the estimator can observe.
 Only a flow holding the extra ceiling runs this check.
 
-- After two measured rounds at the saved ceiling, allow up to `floor(drain_cwnd / 32)` additional packets
-  for two measured rounds. Keep the ordinary clamped target, configured window limits and pacing gain in force.
-  Skip the increase if the ceiling is below 32 packets or below the configured floor.
+- After two measured rounds at the saved ceiling, allow up to
+  `max(floor(drain_cwnd / 32), floor(drain_cwnd / 50) + 1)` additional packets for two measured rounds.
+  The second term is the smallest whole-packet increase strictly above 2%. It changes only ceilings of
+  50–63 packets, which now try two extra packets. Keep the ordinary clamped target, configured window limits
+  and pacing gain in force. Skip the increase if the ceiling is below 32 packets or below the configured floor.
 - Compare the second enlarged round's peak with the last capped round's peak, skipping the first enlarged
   round because it includes the preceding flight. If the actual window grew and delivery increased by more
   than 2%, remove the extra ceiling. The normal guardrail can still limit sending, and a later capacity drop
@@ -371,6 +378,14 @@ delay more conservative and introduces no risk of overestimation; the problem th
 computed threshold is too small and easily triggered by scheduling noise is covered by the fixed lower bound
 `max_queue_delay_ms` in the threshold formula.
 
+**When the base RTT rises**. An expired RTT minimum can be replaced by a sample that includes queueing. This
+can clear the guardrail even though the path has lost capacity. If a clamp is active when the effective base
+RTT rises, `skyline_rebase_bandwidth()` bounds both the live estimate and its protected floor by the best
+delivery rate in the current flight and up to three recent measured rounds within `bw_window_rtts`. It clears
+older slots so a later filter update cannot restore the old peak. This happens on the ACK that raises the base,
+even between round boundaries, before calculating cwnd or pacing. New delivery samples can raise the estimate
+immediately. An unchanged or falling baseline leaves the history intact.
+
 **Bandwidth estimate**: each measured round adds its peak delivery rate to a 20-slot filter. The estimate takes
 the maximum over the most recent `bw_window_rtts` slots (12 by default) and any higher sample in the current
 round. Application-limited samples are excluded. The guardrail handles changes in delivery as follows.
@@ -378,7 +393,10 @@ round. Application-limited samples are excluded. The guardrail handles changes i
 - If the round just completed was clamped, `skyline_clamp_limited()` compares its peak with the lower of
   `previous estimate × guardrail_gain` and `cwnd × MSS × 8 / smoothed RTT in seconds`. At or above 75% of that
   limit, the sender's own clamp can explain the rate. The real sample still enters the filter, but the previous
-  estimate acts as a floor for this update, even if the old peak expires. A higher sample can still raise it.
+  estimate acts as a floor only if the next round is also clamped. A higher sample can still raise it.
+  When the clamp ends, the filter uses its measured maximum and any higher sample on the boundary ACK.
+  This also applies when no measurement entered the filter that round. A dip just below the delay threshold
+  cannot combine an expired peak with the full mode gain.
   The estimate also has this protection throughout the window trial, its recovery checks and the first round
   after the extra ceiling is lifted while the guardrail remains active. After an unsuccessful trial, when
   delay falls out of the severe range, the completed flight still reflects the longer RTT. The filter protects
@@ -504,10 +522,9 @@ been created before it takes effect, and on many VPSes a "one-click speed-up" sc
 `cake`/`fq_pie`.
 
 **Gain selection**: with M2 on and in STARTUP, `startup_gain`; in all other cases (M2 on and in CRUISE, or M2 off),
-`cruise_pacing_gain`. When the guardrail fires, whatever was computed before is forcibly clamped to `guardrail_gain`
--- this is the only remaining "below normal" gain path, and it is one-shot, re-evaluated every round, not a sticky
-state. The guardrail evaluation (`queue_clamped`) happens only with M2 on: in the M2-off, M4-on combination, pacing
-has no guardrail.
+`cruise_pacing_gain`. When the guardrail fires, `guardrail_gain` replaces the computed pacing gain for that
+round. M2 rechecks the trigger each round. The separate window ceiling in section 6 can span multiple rounds
+without raising the pacing gain. With M2 off, M4 has no guardrail.
 
 **pacing floor**: the pacing rate is no lower than "one minimum window per base RTT", i.e.
 `minimum window × MSS / base RTT`; the minimum window is `min_cwnd_packets` with M2 on and a fixed 4 packets with it off. This is the pacing

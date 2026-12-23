@@ -31,7 +31,7 @@
  * is on -- the queue-delay/ECN guardrail (flow->queue_clamped) is the only
  * thing still allowed to restrain the flow, acting by clamping the gain
  * skyline_set_cwnd_target()/skyline_apply_pacing() use (`guardrail_gain_permille`),
- * not by cutting cwnd.
+ * and, for sustained low delivery, temporarily limiting cwnd.
  */
 #define SKYLINE_ABI_VERSION 9
 /* Slots in skyline_flow_state.bw_samples, and so the largest bw_window_rtts.
@@ -274,7 +274,7 @@ struct skyline_flow_state {
      */
     union {
         __u32 tcp_cwnd;
-        /* M2 on: a temporary window ceiling during a severe queue. Switching
+        /* M2 on: a temporary ceiling for persistent queueing. Switching
          * M2 resets the model before the other interpretation is used.
          */
         __u32 drain_cwnd;
@@ -307,7 +307,7 @@ struct skyline_flow_state {
      * still allowed to restrain a loss-tolerant flow. Consumed by
      * skyline_set_cwnd_target() and skyline_apply_pacing(), which use
      * guardrail_gain_permille instead of the mode gain for the rest of the
-     * round. A severe queue can also cap cwnd at drain_cwnd. Clearing the
+     * round. The trial can also cap cwnd at drain_cwnd. Clearing the
      * guardrail ends that trial immediately. Only set while M2 is on.
      */
     __u32 queue_clamped;
