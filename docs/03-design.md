@@ -262,7 +262,7 @@ stateDiagram-v2
   below). After exiting it goes straight into CRUISE without actively draining the queue (draining the queue is a
   queue-hygiene/fairness behaviour, which runs against the "no fairness goal" orientation).
 - **CRUISE**: cwnd target gain `cruise_inflight_gain`, pacing gain `cruise_pacing_gain`, both of which must be ≥1.0.
-  There is no periodic probing phase. A pacing gain above 1.0 lets the bandwidth estimate grow as new samples
+  There is no periodic pacing boost. A pacing gain above 1.0 lets the bandwidth estimate grow as new samples
   arrive. A gain of exactly 1.0 leaves no such headroom without compensation. CRUISE is the end
   state: once entered, it is never left unless everything is reset (a configuration switch/a new connection).
 
@@ -337,14 +337,31 @@ a smaller window without lowering the bandwidth estimate or changing the pacing 
    packets. M2 tries this ceiling only if it is positive and below the current cwnd. It stays fixed for three
    measured rounds so that a reduced flight cannot successively shrink its own budget. The configured window
    floor and ceiling still apply.
-3. If queueing remains above the ordinary threshold but falls to at most twice that threshold, the ceiling
-   stays in effect. If delay is still severe after the trial or becomes severe again, the ordinary clamp
-   resumes without another trial during the same uninterrupted run of measured queue hits. An unmeasured
-   round or a CE mark without excessive queueing cancels the extra limit. CE alone never starts a trial.
+3. If queueing remains above the ordinary threshold but falls to at most twice that threshold, M2 holds the
+   ceiling and checks for recovery as described below. If delay is still severe after the trial, the ordinary
+   clamp resumes. Another trial can start only after the severe delay subsides. An unmeasured round or a CE
+   mark without excessive queueing cancels the extra limit. CE alone never starts a trial.
 
 The nonzero values of `queue_clamped` track these steps. The cap shares storage with the CUBIC-only
-`tcp_cwnd` field. A module switch resets the model before the new interpretation is used. While the cap is
-held, capacity recovery can take longer to detect if the delay remains above the ordinary threshold.
+`tcp_cwnd` field. A module switch resets the model before the new interpretation is used.
+
+**Recovery while the guardrail is still active**. After a capacity drop, the path can regain bandwidth while
+its RTT stays high. A fixed ceiling then limits both the amount sent and what the estimator can observe.
+Only a flow holding the extra ceiling runs this check.
+
+- After two measured rounds at the saved ceiling, allow up to `floor(drain_cwnd / 32)` additional packets
+  for two measured rounds. Keep the ordinary clamped target, configured window limits and pacing gain in force.
+  Skip the increase if the ceiling is below 32 packets or below the configured floor.
+- Compare the second enlarged round's peak with the last capped round's peak, skipping the first enlarged
+  round because it includes the preceding flight. If the actual window grew and delivery increased by more
+  than 2%, remove the extra ceiling. The normal guardrail can still limit sending, and a later capacity drop
+  can start a new trial.
+- Otherwise restore the saved ceiling for a settling round before repeating the check. A fresh CE mark
+  during the check suppresses the increase. Severe delay during the check returns the window to the saved
+  ceiling and rechecks severity before releasing a failed drain trial.
+
+This trades a small amount of additional queueing on a still-limited path for a chance to detect recovery.
+Clearing the guardrail restores the ordinary mode gain immediately, regardless of the check's progress.
 
 **Estimating the base RTT**: take the larger of `min_rtt_us` and the windowed minimum of `srtt` (`min_srtt_us`), rather
 than `min_rtt_us` alone -- under network reordering some packets bypass the actual queueing/transmission delay and
@@ -362,8 +379,10 @@ round. Application-limited samples are excluded. The guardrail handles changes i
   `previous estimate × guardrail_gain` and `cwnd × MSS × 8 / smoothed RTT in seconds`. At or above 75% of that
   limit, the sender's own clamp can explain the rate. The real sample still enters the filter, but the previous
   estimate acts as a floor for this update, even if the old peak expires. A higher sample can still raise it.
-  The three trial rounds and the first round after a failed trial also protect the estimate, since their
-  samples can span the change in window size.
+  The estimate also has this protection throughout the window trial, its recovery checks and the first round
+  after the extra ceiling is lifted while the guardrail remains active. After an unsuccessful trial, when
+  delay falls out of the severe range, the completed flight still reflects the longer RTT. The filter protects
+  this boundary and the first flight under the ordinary clamp so the shorter RTT cannot cause a fresh cut.
 - With an active slowdown and delay above twice the threshold, M2 uses the window trial above and skips early
   peak clipping, including while it waits for consistent measurements. This avoids cutting both the estimate
   and the window in response to the same transient slowdown. The samples still age normally outside the
@@ -738,8 +757,8 @@ groups that work together:
   compensation is a positive feedback loop (the more is lost, the more is compensated), and the old guardrail
   threshold sat just above the queueing delay such links can actually build up, so it almost never fired.
 - **Open up the "throttle"**: `cruise_pacing_gain` 1.1 → 1.25, `cruise_inflight_gain` 2.0 → 3.0, STARTUP exit
-  criterion 3 rounds / 25% → 5 rounds / 20%. CRUISE is the end state and has no periodic probing, so the bandwidth
-  estimate can be refreshed upward only by a pacing gain > 1.0.
+  criterion 3 rounds / 25% → 5 rounds / 20%. CRUISE is the end state. A pacing gain above 1.0 gives the bandwidth
+  estimate room to rise without a periodic pacing boost.
 
 These round counts were chosen when a round lasted about two RTT. From ABI 9 a round lasts about one RTT (section 3),
 so the shipped values doubled to keep the same lengths in RTT: `bw_window_rtts` 6 → 12 and `startup_plateau_rtts`

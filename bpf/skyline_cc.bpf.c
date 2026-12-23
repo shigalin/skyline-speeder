@@ -495,13 +495,19 @@ static __always_inline __u32 skyline_guardrail_gain(const struct skyline_config 
     return config->guardrail_gain_permille ? config->guardrail_gain_permille : 1000U;
 }
 
+/* Ordered by measured round. RESET through OBSERVE form the recovery cycle. */
 enum skyline_clamp {
     SKYLINE_CLAMP_OFF,
     SKYLINE_CLAMP_NORMAL,
     SKYLINE_DRAIN_START,
     SKYLINE_DRAIN_SETTLE,
     SKYLINE_DRAIN_CHECK,
+    SKYLINE_DRAIN_RESET,
     SKYLINE_DRAIN_HOLD,
+    SKYLINE_DRAIN_BASELINE,
+    SKYLINE_DRAIN_PROBE,
+    SKYLINE_DRAIN_OBSERVE,
+    SKYLINE_DRAIN_REOPEN,
     SKYLINE_DRAIN_RELEASE,
     SKYLINE_DRAIN_DONE,
 };
@@ -521,14 +527,39 @@ static __always_inline __u32 skyline_queue_clamp(struct tcp_sock *tp,
 
     /* Allow the old flight to drain and srtt to settle. If the delay stays
      * severe, the path itself may have got longer. Restore the normal clamp
-     * and don't repeat the trial during this run of guardrail hits.
+     * and don't repeat the trial until the severe delay subsides.
      */
     if (state == SKYLINE_DRAIN_START || state == SKYLINE_DRAIN_SETTLE)
         return state + 1;
-    if (state == SKYLINE_DRAIN_CHECK || state == SKYLINE_DRAIN_HOLD)
+    if (state == SKYLINE_DRAIN_CHECK)
         return severe ? SKYLINE_DRAIN_RELEASE : SKYLINE_DRAIN_HOLD;
+    /* A recovered path can still have enough propagation delay to keep the
+     * guardrail on. Compare a full flight under the cap with one under a
+     * slightly larger cap. Let the first flight after each change settle.
+     * A failed probe restores the saved cap, never a fraction of it.
+     */
+    if (state == SKYLINE_DRAIN_REOPEN)
+        return SKYLINE_CLAMP_NORMAL;
+    if (state == SKYLINE_DRAIN_RESET)
+        return SKYLINE_DRAIN_HOLD;
+    if (state >= SKYLINE_DRAIN_HOLD && state <= SKYLINE_DRAIN_OBSERVE) {
+        if (severe)
+            return SKYLINE_DRAIN_CHECK;
+        if (tp->delivered_ce != flow->last_delivered_ce || flow->drain_cwnd < 32U ||
+            flow->drain_cwnd < flow->config.min_cwnd_packets)
+            return SKYLINE_DRAIN_HOLD;
+        if (state == SKYLINE_DRAIN_OBSERVE) {
+            __u64 baseline = flow->bw_samples[2];
+
+            if (tp->snd_cwnd > flow->drain_cwnd && baseline &&
+                flow->bw_samples[0] > baseline + baseline / 50)
+                return SKYLINE_DRAIN_REOPEN;
+            return SKYLINE_DRAIN_RESET;
+        }
+        return state + 1;
+    }
     if (state == SKYLINE_DRAIN_RELEASE || state == SKYLINE_DRAIN_DONE)
-        return SKYLINE_DRAIN_DONE;
+        return severe ? SKYLINE_DRAIN_DONE : SKYLINE_DRAIN_REOPEN;
     if (!state || !severe)
         return SKYLINE_CLAMP_NORMAL;
 
@@ -565,11 +596,18 @@ static __always_inline bool skyline_clamp_limited(struct tcp_sock *tp,
 
     if (!flow->queue_clamped || !limit)
         return false;
-    /* Samples straddling a window change still reflect the old window.
-     * Don't shrink the estimate too, including on the first round back.
+    /* Delivery reflects our own cap throughout the trial and its recovery
+     * cycle. Protect the estimate through the first uncapped flight too.
      */
-    if ((flow->queue_clamped >= SKYLINE_DRAIN_START && flow->queue_clamped <= SKYLINE_DRAIN_CHECK) ||
-        flow->queue_clamped == SKYLINE_DRAIN_RELEASE)
+    if (flow->queue_clamped >= SKYLINE_DRAIN_START && flow->queue_clamped <= SKYLINE_DRAIN_RELEASE)
+        return true;
+    /* After an abandoned trial, the first lower srtt describes the new
+     * path but the completed flight still ran at the old RTT. Comparing
+     * it with cwnd / new_srtt would cut the estimate just as capacity
+     * returns. Protect that boundary until REOPEN takes over.
+     */
+    if (flow->queue_clamped == SKYLINE_DRAIN_DONE &&
+        skyline_queue_delay_us(tp, flow) <= 2 * skyline_max_queue_delay_us(flow, config))
         return true;
     if (srtt && window && window <= ~0ULL / (8ULL * USEC_PER_SEC)) {
         __u64 window_bps = window * 8ULL * USEC_PER_SEC / srtt;
@@ -1135,8 +1173,16 @@ static __always_inline void skyline_set_cwnd_target(struct tcp_sock *tp,
     if (flow->queue_clamped)
         gain = skyline_guardrail_gain(config);
     target = skyline_bdp_packets(tp, flow, config, gain, inflation);
-    if (flow->queue_clamped >= SKYLINE_DRAIN_START && flow->queue_clamped <= SKYLINE_DRAIN_HOLD)
-        target = min_t(__u32, target, flow->drain_cwnd);
+    if (flow->queue_clamped >= SKYLINE_DRAIN_START && flow->queue_clamped <= SKYLINE_DRAIN_OBSERVE) {
+        __u64 cap = flow->drain_cwnd;
+
+        /* Test for headroom without raising pacing or exceeding the
+         * ordinary clamped target. Keep the saved window unchanged.
+         */
+        if (flow->queue_clamped >= SKYLINE_DRAIN_PROBE)
+            cap += cap / 32;
+        target = min_t(__u64, target, cap);
+    }
     tp->snd_cwnd = target;
     if (config->max_cwnd_packets && tp->snd_cwnd > config->max_cwnd_packets)
         tp->snd_cwnd = config->max_cwnd_packets;

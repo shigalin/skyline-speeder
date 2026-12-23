@@ -429,7 +429,7 @@ the file have no effect; when downgrading to 0.5.0 or newer, first remove the ke
 | `startup_gain` | f64 | The single gain in STARTUP, applied to both the cwnd target and the pacing rate, range 1.0-1000 |
 | `cruise_inflight_gain` | f64 | The cwnd-target gain in CRUISE, range 1.0-1000 -- deliberately looser than `cruise_pacing_gain`: cwnd only needs not to be the limiting factor, and the real rate limiter is pacing |
 | `cruise_pacing_gain` | f64 | The pacing-rate gain in CRUISE (the rate limit actually in effect when M4 is on), range 1.0-1000 |
-| `guardrail_gain` | f64 | The gain applied to both the cwnd target and the pacing rate when the queue-delay/ECN guardrail fires, range 0.0-1.0. Both 0 and 1 cancel acceleration. A gain strictly between them also permits a temporary cwnd ceiling when queueing exceeds twice the threshold and two measured rounds show a large drop in delivery (`docs/03-design.md` section 6) |
+| `guardrail_gain` | f64 | The gain applied to both the cwnd target and the pacing rate when the queue-delay/ECN guardrail fires, range 0.0-1.0. Both 0 and 1 cancel acceleration. A gain strictly between them also permits a temporary cwnd ceiling when queueing exceeds twice the threshold and two measured rounds show a large drop in delivery. A successful recovery check lifts only that ceiling. The gain still applies until the guardrail clears (`docs/03-design.md` section 6) |
 
 The floating-point fields in this section and the next must all be finite numbers: TOML can write `nan` and `inf`,
 which on the BPF side become 0 and the u32 maximum respectively, and in the status JSON become a `null` that no reader

@@ -112,8 +112,8 @@ startup_gain = 3.0
 # often the only way left); going up to 4.0 showed no further gain.
 cruise_inflight_gain = 3.0
 # The pacing-rate gain of SKYLINE_MODE_CRUISE -- the rate limit actually in
-# force while M4 is on. CRUISE is the end state and has no periodic probing, so
-# the bandwidth estimate can only be refreshed upwards through this > 1.0 gain;
+# force while M4 is on. CRUISE has no periodic pacing boost. A gain above
+# 1.0 gives the bandwidth estimate room to grow during normal operation;
 # too low a gain and the estimate climbs slowly. 1.25 was chosen together with
 # the tightened loss compensation and guardrail: raising it alone, without
 # tightening those two, only adds retransmissions and buys no speed, and going
@@ -127,7 +127,9 @@ cruise_pacing_gain = 1.25
 # value proven optimal; 0.0 means only cancel the acceleration without slowing
 # down (gain back to 1.0). A gain strictly between 0 and 1 also allows
 # a temporary cwnd ceiling if a severe queue persists and two measured
-# rounds indicate a large drop in delivery. See docs/03-design.md section 6.
+# rounds indicate a large drop in delivery. While that ceiling is held,
+# small window increases check for recovery without raising the pacing
+# gain. See docs/03-design.md section 6.
 guardrail_gain = 0.8
 
 [loss_classifier]
