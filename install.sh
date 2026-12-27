@@ -21,6 +21,8 @@
 #   sudo ./install.sh                  # install the published release; a host that
 #                                      # cannot run it builds from source instead
 #   sudo ./install.sh --source         # build this source tree on this host
+#   sudo ./install.sh --fixed-120      # opt in to fixed 120 Mbps per TCP connection
+#   sudo ./install.sh --no-fixed-120   # restore the default adaptive mode
 #   sudo ./install.sh --prebuilt       # the published release, never a build: fails
 #                                      # on a host that cannot run it
 #   sudo ./install.sh --release <tag>  # --prebuilt, pinned to that release
@@ -120,6 +122,7 @@ KVER="$(uname -r)"
 MODE=install
 ENABLE=1
 RESET_TUNING=0
+FIXED_120=
 UNINSTALLING=0
 TUNING_BACKUP=
 SOURCE=auto           # auto | build | prebuilt; auto is resolved below
@@ -1576,6 +1579,27 @@ reset_tuning() {
         }' "$1" installed=1 "$2"
 }
 
+# This top-level switch is independent of the 17 tuning fields. Older
+# installations have no key. Preserve other settings and inline comments.
+set_fixed_120() {
+    awk -v value="$1" '
+        { lines[NR] = $0 }
+        /^[[:space:]]*#/ { next }
+        /"""|\047\047\047/ { bad = 1; exit }
+        /^[[:space:]]*\[/ { table = 1 }
+        !table && /^[[:space:]]*(fixed_120_mbps|"fixed_120_mbps"|\047fixed_120_mbps\047)[[:space:]]*=/ {
+            if (seen++ || !match($0, /=[[:space:]]*(true|false)[[:space:]]*(#.*)?$/)) {
+                bad = 1; exit
+            }
+            sub(/true|false/, value, lines[NR])
+        }
+        END {
+            if (bad || !NR) exit 1
+            if (!seen) print "fixed_120_mbps = " value
+            for (i = 1; i <= NR; i++) print lines[i]
+        }' "$2"
+}
+
 # Stage on the destination filesystem. A failed write must leave the active
 # file intact. Resolve a symlink so the rename preserves the link itself.
 install_verified_config() {
@@ -1587,7 +1611,7 @@ install_verified_config() {
         STAGED_CFG=$(mktemp "$dest.XXXXXX") || die "cannot stage $CFG"
         cp -p "$dest" "$STAGED_CFG" && cat "$VERIFY_FROM" >"$STAGED_CFG" \
             || die "cannot stage the verified configuration for $CFG"
-        if [ "$RESET_TUNING" -eq 1 ]; then
+        if [ "$RESET_TUNING" -eq 1 ] || [ -n "$FIXED_120" ]; then
             STAGED_BACKUP=$(mktemp "$dest.bak.XXXXXX") || die "cannot back up $CFG"
             cat "$WORK/original.toml" >"$STAGED_BACKUP" || die "cannot back up $CFG"
         fi
@@ -1597,16 +1621,16 @@ install_verified_config() {
     [ "$original" = "$current" ] && [ "$(readlink -f "$CFG")" = "$dest" ] \
         || die "$CFG changed during verification; retry the install"
     if [ "$original" = "$proposed" ]; then
-        ok "tuning in $CFG already matches the target version"
+        ok "$CFG already matches the requested settings"
         return 0
     fi
     TUNING_BACKUP=$STAGED_BACKUP STAGED_BACKUP=
     mv -f "$STAGED_CFG" "$dest" || die "cannot replace $CFG"
     STAGED_CFG=
+    [ -z "$TUNING_BACKUP" ] || ok "previous configuration saved to $TUNING_BACKUP"
     if [ "$RESET_TUNING" -eq 1 ]; then
-        ok "previous configuration saved to $TUNING_BACKUP"
         ok "applied the target version's tuning defaults to $CFG"
-    else
+    elif [ -n "$ROUND_NEW" ]; then
         ok "bw_window_rtts / startup_plateau_rtts changed from $ROUND_NOW to $ROUND_NEW"
     fi
 }
@@ -2688,6 +2712,10 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --check) MODE=check; shift ;;
         --reset-tuning) RESET_TUNING=1; shift ;;
+        --fixed-120|--no-fixed-120)
+            [ -z "$FIXED_120" ] || die "specify only one of --fixed-120 and --no-fixed-120"
+            if [ "$1" = --fixed-120 ]; then FIXED_120=true; else FIXED_120=false; fi
+            shift ;;
         --no-enable) ENABLE=0; shift ;;
         --uninstall) MODE=uninstall; UNINSTALLING=1; shift ;;
         --restore-pre-install) RESTORE=pre-install; shift ;;
@@ -2712,6 +2740,9 @@ done
 
 if [ "$RESET_TUNING" -eq 1 ] && [ "$UNINSTALLING" -eq 1 ]; then
     die "--reset-tuning cannot be combined with --uninstall"
+fi
+if [ -n "$FIXED_120" ] && [ "$UNINSTALLING" -eq 1 ]; then
+    die "--fixed-120 and --no-fixed-120 cannot be combined with --uninstall"
 fi
 
 # Both go into the release API's URL, and curl resolves a ../ in it: a tag of
@@ -3563,6 +3594,12 @@ if [ "$MODE" = check ]; then
     elif [ -e "$CFG" ]; then
         info "bw_window_rtts / startup_plateau_rtts in $CFG may change when the target template is available (6/5 <-> 12/10, 10/3 <-> 20/6)"
     fi
+    if [ -n "$FIXED_120" ]; then
+        if [ -e "$CFG" ]; then
+            set_fixed_120 "$FIXED_120" "$CFG" >/dev/null || die "cannot safely change fixed_120_mbps in $CFG"
+        fi
+        info "would set fixed_120_mbps = $FIXED_120 with a supporting build and back up $CFG if changed"
+    fi
     info "preflight complete"
     printf '\n' >&3
     sponsor '--'
@@ -4085,6 +4122,15 @@ elif [ "$CFG_FRESH" -eq 1 ]; then
 else
     die "$CFG disappeared during installation; retry the install"
 fi
+if [ -n "$FIXED_120" ]; then
+    grep -Eq '^[[:space:]]*fixed_120_mbps[[:space:]]*=' "$TEMPLATE" \
+        || die "the selected build does not support --fixed-120. Use --source with a supporting tree."
+    # Use the snapshot for both the edit and the concurrent-change check.
+    if [ "$VERIFY_FROM" = "$CFG" ]; then VERIFY_FROM=$WORK/original.toml; fi
+    set_fixed_120 "$FIXED_120" "$VERIFY_FROM" >"$WORK/mode.toml" \
+        || die "cannot safely change fixed_120_mbps in $VERIFY_FROM"
+    VERIFY_FROM=$WORK/mode.toml
+fi
 # bpf_dir is a required key, one `bpf_dir = "..."` line in every shipped
 # configuration; anything else is refused rather than guessed at.
 awk -v dir="$NEW_BPF" '
@@ -4112,6 +4158,9 @@ if [ "$VERIFY_FROM" != "$CFG" ]; then
         install -d /etc/skyline-speeder
         install -m 0644 "$VERIFY_FROM" "$CFG"
     fi
+fi
+if [ -n "$FIXED_120" ]; then
+    ok "verified fixed_120_mbps = $FIXED_120 in $CFG"
 fi
 if [ -n "$ROUND_RECORD" ]; then
     if STAGED_CFG=$(mktemp "$ROUNDS_REC.XXXXXX") && printf '%s\n' "$ROUND_RECORD" >"$STAGED_CFG" \
@@ -4756,10 +4805,15 @@ cat >&3 <<EOF
    The shipped values are already tuned; most hosts need no change. The guide
    has four ready-made presets. The knobs worth knowing, with current values:
 EOF
-knob --cruise-pacing-gain cruise_pacing_gain "steady rate = this x estimated bandwidth"
-knob --guardrail-gain guardrail_gain "on real congestion, slow to this share"
-knob --loss-inflation-max-ratio loss_inflation_max_ratio "loss made up for, at most (0.10 ~ +11%)"
-knob --max-queue-delay-ms max_queue_delay_ms "queueing delay treated as congestion"
+if [ "$(status_value fixed_120_mbps)" = true ]; then
+    printf '   Fixed 120 Mb/s per connection with M2 and M4. No automatic backoff.\n' >&3
+    printf '   Use --no-fixed-120 on install or upgrade to restore adaptive mode.\n' >&3
+else
+    knob --cruise-pacing-gain cruise_pacing_gain "steady rate = this x estimated bandwidth"
+    knob --guardrail-gain guardrail_gain "on real congestion, slow to this share"
+    knob --loss-inflation-max-ratio loss_inflation_max_ratio "loss made up for, at most (0.10 ~ +11%)"
+    knob --max-queue-delay-ms max_queue_delay_ms "queueing delay treated as congestion"
+fi
 knob --max-pacing-mbps max_pacing_mbps "pacing cap per connection, not host-wide"
 cat >&3 <<EOF
    Live:        ${SUDO}ssctl set-module-config --max-pacing-mbps 1200 ...

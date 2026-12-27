@@ -4,6 +4,9 @@ This document is for engineers who maintain or improve Skyline Speeder. It descr
 overall architecture, the mechanism of each module, the data flow between modules, and how the control plane is
 implemented.
 
+Adaptive window and pacing control remain the default. Section 6 describes
+the optional fixed 120 Mbps path.
+
 ## 1. Design goals and orientation
 
 Skyline Speeder is deployed only on the TCP **sender**. It needs no change to the client and no change to protocol
@@ -235,6 +238,36 @@ semantics the "controlled cubic" control condition needs.
 7 and 13.5.
 
 ## 6. M2: adaptive cwnd
+
+**Optional fixed rate.** Only when the top-level `fixed_120_mbps` is true
+and M2 and M4 are both enabled does the flow use the fixed-rate path.
+The selection uses bit 6 of the existing feature mask in the per-flow
+configuration. The sender sets pacing at
+connection setup and on each ACK. The budget is the smallest of 120 Mbps,
+the configured pacing cap and the socket pacing cap. Keep the initial window
+at setup within the packet caps. When smoothed RTT and MSS are available on
+an ACK, use the following window before applying the packet limits.
+
+```
+cwnd = ceil(2 × capped bytes per second × smoothed RTT in seconds / MSS)
+```
+
+The configured minimum and maximum apply, with the kernel window clamp
+taking precedence. The maximum also limits a window restored after a
+spurious reduction. TCP retains its receiver window, retransmission timers
+and recovery rules. A pacing budget does not guarantee payload throughput.
+
+The fixed-rate path skips delivery-rate sampling and neither increases the
+target to compensate for loss nor decreases it on queueing, timeout, loss,
+ACK compression or CE. RTT and loss counters, queue indications and CE
+events remain available for observation. The window can vary with RTT, MSS
+and hard limits. Each connection has an independent budget. On slower or
+shared paths this can lead to long queues, retransmissions and stalls.
+
+**Model-based operation (default).** The following logic applies when the
+fixed-rate path is inactive. Changing the 17 tuning parameters leaves the
+mode selection intact.
+
 
 `skyline_cong_control()` dispatches on `feature_mask`: with M2 on, `skyline_set_cwnd_target()` assigns
 `tp->snd_cwnd` directly on every ACK and in every TCP congestion state (`Open`/`Recovery`/`CWR` alike), bypassing the

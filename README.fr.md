@@ -78,9 +78,13 @@ sudo ./install.sh --check      # vérifications préalables uniquement, aucune m
 sudo ./install.sh              # la version publiée (compilée sur place seulement si elle ne peut pas tourner)
 sudo ./install.sh --source     # compiler cette arborescence depuis les sources
 sudo ./install.sh --release v0.6.2   # exactement cette version publiée, sinon abandon
+sudo ./install.sh --source --fixed-120     # activer 120 Mbit/s par connexion
+sudo ./install.sh --source --no-fixed-120  # rétablir le mode adaptatif
 sudo ./install.sh --reset-tuning     # installer ou mettre à niveau avec les 17 valeurs par défaut de la version cible
 sudo ./install.sh --uninstall --restore-pre-install   # désinstaller et restaurer le contrôle de congestion et la qdisc d'avant l'installation
 ```
+
+Le mode adaptatif est actif par défaut. Avec `adaptive-cwnd` et `pacing`, `--fixed-120` vise 120 Mbit/s par connexion sans estimer la bande passante ni ralentir automatiquement, même en cas de marquage ECN CE. Les plafonds restent en vigueur. Les mises à jour conservent ce choix. Vérifiez le mode avec `ssctl status`.
 
 Pour mettre à jour, relancez l'installateur : il draine les flux en cours pendant 60 secondes au maximum, puis rattache `skyline_cc`. Une nouvelle installation utilise `cruise_pacing_gain = 1.10`. La mise à niveau conserve vos réglages par défaut. Avec `--reset-tuning`, l’installateur sauvegarde le fichier avant toute modification des 17 réglages et applique les valeurs par défaut de la version cible.
 

@@ -44,6 +44,7 @@ The default state after a one-line install:
 
 | Item | Default | Notes |
 |---|---|---|
+| Fixed 120 Mbps per connection | **Off** | Adaptive mode is the default. See below. |
 | The four acceleration modules | **All on** | See the next section |
 | Dynamic RTO adjustment | **Off** | Turn it on by hand; see section 5 |
 | DSCP marking of retransmitted packets | **Off, and the value is 0** | ⚠️ See section 6; **you must ask your network administrator before turning it on** |
@@ -68,6 +69,28 @@ sudo ssctl status
 ```
 
 ---
+
+### Optional fixed 120 Mbps per connection
+
+Use one of these commands from a checkout that supports the switch.
+
+```bash
+sudo ./install.sh --source --fixed-120       # enable fixed mode
+sudo ./install.sh --source --no-fixed-120    # restore adaptive mode
+sudo ssctl status                           # check the selected mode
+sudo ssctl flows                            # inspect the target and caps
+```
+
+The installer saves `fixed_120_mbps` at the top level of
+`/etc/skyline-speeder/speeder.toml`. New installs and files missing the key
+use `false`. Omitting both flags on upgrade preserves the existing choice,
+even with `--reset-tuning`. This switch is independent of `ssctl set-module-config`.
+A manual file change requires a daemon restart.
+
+With both `adaptive-cwnd` and `pacing` active, fixed mode skips bandwidth
+estimation and targets 120 Mbps per connection, subject to hard caps.
+Loss, queue growth and ECN CE marks do not lower the target. This can cause
+retransmissions or stalls on shared or lower-capacity paths.
 
 ## 3. The four acceleration modules and what each one does
 

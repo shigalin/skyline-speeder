@@ -56,6 +56,8 @@ bitflags! {
         /// applies regardless of `enabled_modules`. See
         /// bpf/include/skyline_abi.h's SKYLINE_FEATURE_AUTO_PACING doc comment.
         const AUTO_PACING = 1 << 5;
+        /// Independent of the tuning coefficients. Requires M2 and M4.
+        const FIXED_120_MBPS = 1 << 6;
     }
 }
 
@@ -593,6 +595,9 @@ pub struct SkylineConfig {
     /// independent-of-`enabled_modules` shape as `prr_pacing_enabled`.
     #[serde(default = "default_true")]
     pub auto_pacing_enabled: bool,
+    /// Persistent opt-in. Legacy configurations use the adaptive model.
+    #[serde(default)]
+    pub fixed_120_mbps: bool,
     pub fallback_cc: String,
     pub max_pacing_mbps: u64,
     pub max_cwnd_packets: u32,
@@ -940,6 +945,9 @@ impl SkylineConfig {
         }
         if self.auto_pacing_enabled {
             mask |= FeatureMask::AUTO_PACING;
+        }
+        if self.fixed_120_mbps {
+            mask |= FeatureMask::FIXED_120_MBPS;
         }
         mask
     }
@@ -1488,6 +1496,9 @@ pub struct RuntimeStatus {
     pub enabled: bool,
     pub generation: u32,
     pub modules: Vec<Module>,
+    /// Configured mode. It only acts when adaptive-cwnd and pacing are active.
+    #[serde(default)]
+    pub fixed_120_mbps: bool,
     pub fallback_cc: String,
     pub active_flows: u64,
     pub tc_stats: Option<TcStats>,
@@ -2125,6 +2136,64 @@ mod tests {
     }
 
     #[test]
+    fn fixed_120_is_opt_in_and_independent_of_module_tuning() {
+        for template in [
+            include_str!("../../../config/speeder.toml"),
+            include_str!("../../../config/speeder-guest.toml"),
+        ] {
+            let default = SkylineConfig::from_toml(template).unwrap();
+            assert!(!default.fixed_120_mbps);
+            let legacy = template.replace("fixed_120_mbps = false", "");
+            let mut config = SkylineConfig::from_toml(&legacy).unwrap();
+            assert!(!config.fixed_120_mbps);
+            assert_eq!(config.kernel_config().feature_mask, 63);
+            let tuning = ModuleTuningConfig::from_config(&config);
+            assert_eq!(tuning, ModuleTuningConfig::from_config(&default));
+            config.fixed_120_mbps = true;
+            tuning.apply_to(&mut config);
+            assert_eq!(
+                config.kernel_config().feature_mask,
+                default.kernel_config().feature_mask | FeatureMask::FIXED_120_MBPS.bits()
+            );
+            assert_eq!(tuning, ModuleTuningConfig::from_config(&config));
+        }
+    }
+
+    #[test]
+    fn installer_switches_fixed_120_without_changing_other_settings() {
+        let installer = include_str!("../../../install.sh");
+        let start = installer.find("set_fixed_120() {").unwrap();
+        let end = start + installer[start..].find("\n}").unwrap() + 2;
+        let script = format!(
+            "{}\nset_fixed_120 \"$1\" - <<<\"$2\"",
+            &installer[start..end]
+        );
+        let edit = |value: &str, input: &str| {
+            let result = std::process::Command::new("bash")
+                .args(["-euc", &script, "test", value, input])
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            String::from_utf8(result.stdout).unwrap()
+        };
+        let template = include_str!("../../../config/speeder-guest.toml");
+        let legacy = template.replace("fixed_120_mbps = false\n", "");
+        for input in [template, &legacy] {
+            let enabled = edit("true", input);
+            assert!(SkylineConfig::from_toml(&enabled).unwrap().fixed_120_mbps);
+            let disabled = edit("false", enabled.trim_end());
+            assert_eq!(
+                toml::Value::try_from(SkylineConfig::from_toml(&disabled).unwrap()).unwrap(),
+                toml::Value::try_from(SkylineConfig::from_toml(input).unwrap()).unwrap()
+            );
+        }
+        assert_eq!(
+            edit("true", "fixed_120_mbps = false  # keep this"),
+            "fixed_120_mbps = true  # keep this\n"
+        );
+    }
+
+    #[test]
     fn installer_reset_changes_only_module_tuning() {
         // Exercise the installer helper without running a privileged install.
         // Give every tunable a different value so a missing key cannot pass.
@@ -2133,6 +2202,7 @@ mod tests {
         let tuning = ModuleTuningConfig::from_config(&target);
         let mut host = SkylineConfig::load("../../config/speeder.toml").unwrap();
         host.fallback_cc = "reno".into();
+        host.fixed_120_mbps = true;
         host.runtime.tc_interface = Some("eth9".into());
         host.redundancy.enabled = false;
         let mut custom = toml::Table::try_from(&tuning).unwrap();

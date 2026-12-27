@@ -49,6 +49,8 @@ sv armed      # whether the guard is armed
 # With a source tree (repository root)
 ./install.sh                  # default: install the latest published prebuilt artifact; build from source automatically when this host cannot run it (section 2.1)
 ./install.sh --source         # build from this source tree on this host
+./install.sh --source --fixed-120     # opt in to 120 Mbps per connection
+./install.sh --source --no-fixed-120  # restore adaptive mode
 ./install.sh --reset-tuning   # install or upgrade with the target version’s 17 tuning defaults
 
 # Without a source tree: Debian/Ubuntu, Fedora and the RHEL family (without curl, first apt-get/dnf install -y curl)
@@ -235,6 +237,8 @@ the same configuration template.
 |---|---|
 | (no arguments) | Installs the latest release's artifact when this host can run the released binaries; otherwise prints the reason and switches to a source build (section 2.1) |
 | `--source` | Builds from this source tree unconditionally |
+| `--fixed-120` | Persist `fixed_120_mbps = true`. Requires a supporting build. With adaptive-cwnd and pacing active, target 120 Mbps per TCP connection without automatic backoff, including on CE. Socket, configuration and TCP limits still apply. |
+| `--no-fixed-120` | Persist `fixed_120_mbps = false` to restore adaptive mode, the default on a fresh installation or when the key is absent. |
 | `--prebuilt` | Installs only the published artifact: when this host cannot run it, aborts before the first step with `error --prebuilt/--release cannot install here: <reason>` and does not switch to a build |
 | `--release <tag>` | Like `--prebuilt`, pinned to that version (also the way to go back to an older version, section 10.3) |
 | `--reset-tuning` | Use the target template’s 17 module tuning defaults, including on upgrades. Back up the old file before changing it. Works with `--source`, `--prebuilt`, `--release` and `--no-enable`. With `--check` only preview the action. Incompatible with `--uninstall` (section 10.1) |
@@ -244,6 +248,13 @@ the same configuration template.
 | `--uninstall` | Uninstalls, switches to bbr + fq, and removes the packages the install added (section 11.3) |
 | `--restore-pre-install` | Only together with `--uninstall` (on its own it exits with an error): restores the pre-install congestion control and qdiscs instead of bbr + fq (section 11.4) |
 | `-h`/`--help` | Prints usage; any other argument exits with `unknown argument` |
+
+Omit both mode flags to keep the saved choice, including during `--reset-tuning`.
+The flags are mutually exclusive and incompatible with `--uninstall`. An explicit
+mode change backs up the existing configuration before replacing it.
+The bootstrap script forwards both flags. Use `--source` from a supporting
+checkout if the published artifact predates them. Verify the mode with
+`ssctl status` and check the pacing target and caps with `ssctl flows`.
 
 Exit code of `--check`: non-zero when the distribution, service manager, kernel, BTF or cgroup requirement is
 not met, or when `--prebuilt`/`--release` cannot install on this host; problems such as packages or the

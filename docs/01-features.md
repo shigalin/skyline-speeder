@@ -38,6 +38,8 @@ git clone https://github.com/shigalin/skyline-speeder.git
 cd skyline-speeder
 sudo ./install.sh              # the published release (builds only where it cannot run)
 sudo ./install.sh --source     # build this tree from source
+sudo ./install.sh --source --fixed-120     # opt in to 120 Mbps per connection
+sudo ./install.sh --source --no-fixed-120  # return to adaptive mode
 sudo ./install.sh --prebuilt   # the published release, or stop
 sudo ./install.sh --check      # preflight only, changes nothing
 sudo ./install.sh --reset-tuning  # install or upgrade with the 17 tuning defaults of the selected version
@@ -108,6 +110,7 @@ The shipped defaults are tuned values; **most deployments should change nothing.
 |---|---|---|---|
 | [skyline_cc and its modules](#modules) | on, for every new TCP connection | sets window and pacing from measured bandwidth | `ssctl enable`, `ssctl drain` |
 | [Coefficients](#coefficients) | tuned values | gains, guardrail, caps, startup behaviour | `ssctl set-module-config` |
+| [Fixed rate](#fixed-rate) | off | targets 120 Mbps per TCP connection with M2 and M4 enabled | `--fixed-120` or `--no-fixed-120` at install or upgrade |
 | [First-flight redundancy](#first-flight-redundancy) | on | sends each connection's handshake and first 64 KiB twice | `ssctl set-redundancy` |
 | [Drift guard](#drift-guard) | on, every 5 s | keeps skyline_cc and `fq` in place | `[guard]` |
 | [Send buffer ceiling](#send-buffer-ceiling) | at least 64 MiB while attached | raises the most a TCP socket may buffer for sending | `[guard] tcp_wmem_max` |
@@ -140,6 +143,19 @@ ssctl disable --module loss-classifier        # one module off, the others as th
 `ssctl enable` without `--modules` keeps the current set, so after `--modules` or `--all-off` name all four to turn everything on again. With all four off, `skyline_cc` behaves like the kernel's own TCP: a neutral baseline for comparisons.
 
 `ssctl enable` takes effect host-wide: on a successful attach it sets `net.ipv4.tcp_congestion_control = skyline_cc`, so every new TCP connection on the machine uses it, while connections already open keep the algorithm they started with. It also puts `fq` in place, raises the [send buffer ceiling](#send-buffer-ceiling), arms the [drift guard](#drift-guard) and starts [first-flight redundancy](#first-flight-redundancy). `ssctl drain` hands new connections to `fallback_cc`, puts the send buffer ceiling back, and stops the guard and the redundancy.
+
+### Fixed rate
+
+Adaptive mode is the default, including for older files without the top-level
+`fixed_120_mbps` key. Set it to `true` or install with `--fixed-120` to select
+the fixed target. Both `adaptive-cwnd` and `pacing` must be active. The window
+then covers two smoothed RTTs at the capped rate after the initial window.
+The sender skips bandwidth estimation, loss compensation and automatic backoff,
+including on severe queueing or CE. Slower links can see substantial queueing,
+retransmissions and stalls. The target remains subject to hard caps.
+
+Normal upgrades and tuning resets preserve this switch. Use `--no-fixed-120`
+to restore the adaptive algorithm. Manual file edits require a daemon restart.
 
 ### Coefficients
 
@@ -293,6 +309,7 @@ From 0.5.0, a misspelt key or one in the wrong section fails `--validate-only`, 
 | host default cc | `net.ipv4.tcp_congestion_control`: what new connections get |
 | fallback on drain | `fallback_cc`: what new connections get after `ssctl drain`; the installer sets it to the one the host's sysctl files select at boot, when this kernel has it -- on a fresh install, and again on every upgrade or reinstall unless you set it yourself |
 | modules | M1-M4; a tick means acting on traffic now, so nothing is ticked while detached |
+| send mode | Adaptive or fixed 120 Mb/s. A fixed setting without both required modules is shown as inactive. |
 | live connections | connections on skyline_cc now |
 | DRIFT GUARD | see [Drift guard](#drift-guard); `tcp_wmem maximum`, see [Send buffer ceiling](#send-buffer-ceiling) |
 | KERNEL | the kernel release; every item on `required` must be ticked. `RACK reorder hook` under `optional` needs a patched kernel, and grey is normal |
@@ -308,11 +325,11 @@ From 0.5.0, a misspelt key or one in the wrong section fails `--validate-only`, 
 | coverage | the share of the host's TCP connections that run on skyline_cc |
 | volume | bytes sent and retransmitted by the connections listed, from the kernel's own counters |
 | the table | per connection: RTT, window in packets, the pacing rate skyline_cc set, the kernel's delivery-rate estimate, bytes sent and the retransmitted share of them |
-| PARAMETERS IN FORCE | the [coefficients](#coefficients), then the RTO bounds, DSCP marking and first-flight copies |
+| PARAMETERS IN FORCE | the [coefficients](#coefficients) or [fixed rate](#fixed-rate) and caps, then the RTO bounds, DSCP marking and first-flight copies |
 | window | the counters below run from the attach |
 | ack decisions | ACKs skyline_cc has acted on |
 | loss events | ACKs on which a loss was detected, as a share of ack decisions |
-| guardrail trips | rounds in which queueing delay or an ECN mark set the gain to `guardrail_gain`, as a share of the rounds checked |
+| guardrail trips | share of rounds with excess queueing or ECN marking. In fixed mode this is observation only. |
 | cwnd at the cap | ACKs after which the window sat at `max_cwnd_packets`: a limit, not congestion |
 | last 1m | the same three over the last minute: whether it is still going on |
 | mode switches | changes between STARTUP and CRUISE |

@@ -47,6 +47,8 @@
 #                                       # install that release, not the latest
 #   ... | sudo bash -s -- --reset-tuning # apply the target's 17 tuning defaults
 #                                       # on install or upgrade
+#   ... | sudo bash -s -- --fixed-120    # fixed 120 Mbps per connection
+#   ... | sudo bash -s -- --no-fixed-120 # restore adaptive mode
 #   ... | sudo bash -s -- --check       # preflight only: installs only what the
 #                                       #   download needs, places no tree
 #   ... | sudo bash -s -- --no-enable   # install without attaching skyline_cc
@@ -470,16 +472,22 @@ main() {
     # Anywhere in the forwarded arguments, not just first: --uninstall now takes
     # a companion flag, and `--restore-pre-install --uninstall` means the same
     # thing to install.sh as the other order.
-    UNINSTALLING=0 RESET_TUNING=0 CHECKING=0
+    UNINSTALLING=0 RESET_TUNING=0 CHECKING=0 FIXED_MODE=
     for arg in "$@"; do
         case "$arg" in
             --uninstall) UNINSTALLING=1 ;;
             --reset-tuning) RESET_TUNING=1 ;;
+            --fixed-120|--no-fixed-120)
+                [ -z "$FIXED_MODE" ] || die "specify only one of --fixed-120 and --no-fixed-120"
+                FIXED_MODE=$arg ;;
             --check) CHECKING=1 ;;
         esac
     done
     if [ "$RESET_TUNING" -eq 1 ] && [ "$UNINSTALLING" -eq 1 ]; then
         die "--reset-tuning cannot be combined with --uninstall"
+    fi
+    if [ -n "$FIXED_MODE" ] && [ "$UNINSTALLING" -eq 1 ]; then
+        die "$FIXED_MODE cannot be combined with --uninstall"
     fi
     if [ "$UNINSTALLING" -eq 1 ] && [ -x "$SRC_DIR/install.sh" ]; then
         info "using existing tree at $SRC_DIR"
@@ -662,6 +670,9 @@ main() {
     # installed source tree aside, and never switch to an unsigned ref.
     if [ "$RESET_TUNING" -eq 1 ] && ! grep -q -e '--reset-tuning' "$UNPACKED/install.sh"; then
         refuse "the installer at $REF does not support --reset-tuning. Use an installer that supports it."
+    fi
+    if [ -n "$FIXED_MODE" ] && ! grep -q -e "$FIXED_MODE" "$UNPACKED/install.sh"; then
+        refuse "the installer at $REF does not support $FIXED_MODE. Use an installer that supports it."
     fi
 
     # A preflight changes nothing, and an uninstall has nothing to keep a tree

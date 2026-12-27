@@ -78,9 +78,13 @@ sudo ./install.sh --check      # 只做預檢，不更動系統
 sudo ./install.sh              # 安裝正式版（本機無法執行時才從原始碼建置）
 sudo ./install.sh --source     # 用目前的原始碼建置
 sudo ./install.sh --release v0.6.2   # 安裝指定的正式版，裝不了就中止
+sudo ./install.sh --source --fixed-120     # 啟用每條連線固定 120 Mbps
+sudo ./install.sh --source --no-fixed-120  # 恢復預設自適應模式
 sudo ./install.sh --reset-tuning     # 安裝或升級時，套用目標版本的 17 項預設參數
 sudo ./install.sh --uninstall --restore-pre-install   # 解除安裝，並還原安裝前的壅塞控制與 qdisc
 ```
+
+預設使用自適應模式。同時啟用 `adaptive-cwnd` 和 `pacing` 時，`--fixed-120` 將每條連線的目標設為 120 Mbps，不估算頻寬，丟包、排隊或收到 ECN CE 標記時也不主動降速。硬性上限仍生效。升級會保留所選模式，可用 `ssctl status` 查看。
 
 升級只要再跑一次安裝腳本：它會先讓現有連線排空（最多等 60 秒），再重新掛載 `skyline_cc`。 全新安裝時，巡航傳送增益預設為 `cruise_pacing_gain = 1.10`。升級時預設保留原有參數。加上 `--reset-tuning` 可套用目標版本的 17 項預設參數，設定有變更時會先備份。
 

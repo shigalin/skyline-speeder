@@ -551,6 +551,7 @@ mod tests {
             enabled: true,
             generation: 2,
             modules: shipped.enabled_modules.clone(),
+            fixed_120_mbps: false,
             fallback_cc: shipped.fallback_cc.clone(),
             active_flows: 0,
             tc_stats: None,
@@ -614,6 +615,7 @@ mod tests {
             .is_some());
         let fields = wire["status"].as_object_mut().expect("status object");
         assert!(fields.remove("version").is_some());
+        assert!(fields.remove("fixed_120_mbps").is_some());
         assert!(fields.remove("guard").is_some());
         assert!(fields.remove("uptime_s").is_some());
         assert!(fields.remove("attached_s").is_some());
@@ -636,6 +638,7 @@ mod tests {
         assert!(decoded.flows.is_none());
         let decoded = decoded.status.expect("status");
         assert_eq!(decoded.version, "");
+        assert!(!decoded.fixed_120_mbps);
         assert_eq!(decoded.guard, GuardStatus::default());
         assert_eq!(decoded.uptime_s, 0);
         assert_eq!(decoded.attached_s, None);

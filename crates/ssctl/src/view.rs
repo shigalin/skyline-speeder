@@ -132,6 +132,12 @@ fn carrying_traffic(status: &RuntimeStatus) -> bool {
     status.enabled && status.guard.live.tcp_congestion_control == SKYLINE_CC_NAME
 }
 
+fn fixed_120_selected(status: &RuntimeStatus) -> bool {
+    status.fixed_120_mbps
+        && status.modules.contains(&Module::AdaptiveCwnd)
+        && status.modules.contains(&Module::Pacing)
+}
+
 /// A drain that has not finished: new connections are on fallback_cc by the
 /// operator's own command, and skyline_cc only serves the ones it had. Not
 /// the "switched back behind the daemon's back" a bare `!carrying` reads as.
@@ -284,6 +290,23 @@ pub fn status(theme: &Theme, response: &Response) -> String {
         modules.push_str(&text);
     }
     page.row(Mark::Info, "modules", &modules);
+    if status.fixed_120_mbps {
+        if fixed_120_selected(status) && status.enabled {
+            page.row(
+                Mark::Info,
+                "send mode",
+                "fixed 120 Mb/s per flow, subject to hard caps",
+            );
+        } else {
+            page.row(
+                Mark::Off,
+                "send mode",
+                "fixed 120 Mb/s configured, requires active M2 and M4",
+            );
+        }
+    } else if status.enabled && status.modules.contains(&Module::AdaptiveCwnd) {
+        page.row(Mark::Info, "send mode", "adaptive");
+    }
     page.row(
         Mark::Info,
         "live connections",
@@ -918,21 +941,38 @@ fn flow_row(theme: &Theme, flow: &FlowRow, peer_width: usize) -> String {
     )
 }
 
-/// The coefficients the daemon is running right now, grouped by what they
-/// do rather than by which table of the configuration file they come from.
-fn parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus) {
-    let tuning: &ModuleTuningConfig = &status.module_tuning;
-    // A module that is switched on but not attached applies to nothing, so
-    // it is not ticked: the mark means "this is acting on your traffic".
-    let on = |module: Module| status.enabled && status.modules.contains(&module);
-    let m2 = on(Module::AdaptiveCwnd);
-    let m3 = on(Module::LossClassifier);
-    let m4 = on(Module::Pacing);
-
-    if status.enabled {
-        page.section("PARAMETERS IN FORCE");
-    } else {
-        page.section("PARAMETERS (CONFIGURED, NOT IN FORCE)");
+fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, m2: bool, m3: bool) {
+    let tuning = &status.module_tuning;
+    if fixed_120_selected(status) {
+        let mark = if status.enabled {
+            Mark::Good
+        } else {
+            Mark::Off
+        };
+        page.row(
+            mark,
+            "pacing rate",
+            &format!(
+                "fixed 120 Mb/s per flow, configured cap {} Mb/s",
+                tuning.max_pacing_mbps
+            ),
+        );
+        page.row(
+            mark,
+            "congestion window",
+            &format!(
+                "two smoothed RTTs, initial {} packets, cap {} packets",
+                tuning.initial_cwnd_packets,
+                count(u64::from(tuning.max_cwnd_packets))
+            ),
+        );
+        page.note(
+            "No bandwidth estimation, loss compensation or automatic backoff on queue delay or CE.",
+        );
+        return;
+    }
+    if status.fixed_120_mbps {
+        page.note("Fixed 120 Mb/s is inactive without both adaptive-cwnd and pacing.");
     }
     page.row(
         if m2 { Mark::Good } else { Mark::Off },
@@ -995,6 +1035,25 @@ fn parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus) {
             tuning.startup_plateau_rtts
         ),
     );
+}
+
+/// The coefficients the daemon is running right now, grouped by what they
+/// do rather than by which table of the configuration file they come from.
+fn parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus) {
+    let tuning: &ModuleTuningConfig = &status.module_tuning;
+    // A module that is switched on but not attached applies to nothing, so
+    // it is not ticked: the mark means "this is acting on your traffic".
+    let on = |module: Module| status.enabled && status.modules.contains(&module);
+    let m2 = on(Module::AdaptiveCwnd);
+    let m3 = on(Module::LossClassifier);
+    let m4 = on(Module::Pacing);
+
+    if status.enabled {
+        page.section("PARAMETERS IN FORCE");
+    } else {
+        page.section("PARAMETERS (CONFIGURED, NOT IN FORCE)");
+    }
+    send_parameters(page, theme, status, m2, m3);
     let framework = format!(
         "{} PRR pacing   {} kernel-equivalent pacing cap   {} M4 pacing",
         theme.mark(if status.enabled && tuning.prr_pacing_enabled {
@@ -1220,7 +1279,9 @@ fn decisions(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus) {
                 &format!("of {} rounds", count(metrics.guardrail_rounds)),
             ),
         );
-        if metrics.guardrail_hits > 0 {
+        if metrics.guardrail_hits > 0 && fixed_120_selected(status) {
+            page.note("Queue delay and ECN marks are recorded without reducing the fixed target.");
+        } else if metrics.guardrail_hits > 0 {
             page.note(
                 "queue delay or an ECN mark held a round's gain back to guardrail_gain \
                  (events.jsonl: type 9)",
@@ -1567,6 +1628,7 @@ mod tests {
             enabled: true,
             generation: 4,
             modules: vec![Module::AdaptiveCwnd, Module::Pacing],
+            fixed_120_mbps: false,
             fallback_cc: "bbr".to_owned(),
             active_flows: 14,
             tc_stats: Some(TcStats {
@@ -1719,6 +1781,24 @@ mod tests {
             status: Some(status),
             flows,
         }
+    }
+
+    #[test]
+    fn fixed_mode_reports_the_effective_path() {
+        let theme = theme();
+        let mut config = healthy();
+        config.fixed_120_mbps = true;
+        let running = reply(config.clone(), Some(sample_flows()));
+        assert!(status(&theme, &running).contains("fixed 120 Mb/s"));
+        let report = flows(&theme, &running);
+        assert!(report.contains("fixed 120 Mb/s"));
+        assert!(!report.contains("held a round's gain"));
+        assert!(!report.contains("startup exit"));
+
+        config.modules.retain(|m| *m != Module::Pacing);
+        let inactive = reply(config, Some(sample_flows()));
+        assert!(status(&theme, &inactive).contains("configured"));
+        assert!(flows(&theme, &inactive).contains("startup exit"));
     }
 
     /// `status` answers "has the host been taken over", and says nothing

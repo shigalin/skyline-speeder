@@ -78,9 +78,13 @@ sudo ./install.sh --check      # 事前チェックのみ（何も変更しな�
 sudo ./install.sh              # 公開リリースを導入（実行できない環境でのみビルド）
 sudo ./install.sh --source     # このツリーをソースからビルド
 sudo ./install.sh --release v0.6.2   # 指定した公開リリースを導入（できなければ中止）
+sudo ./install.sh --source --fixed-120     # 接続ごとに 120 Mbps に固定
+sudo ./install.sh --source --no-fixed-120  # 既定の自動調整に戻す
 sudo ./install.sh --reset-tuning     # インストールまたは更新時に対象バージョンの既定値 17 項目を適用
 sudo ./install.sh --uninstall --restore-pre-install   # 削除し、輻輳制御と qdisc を導入前の設定に戻す
 ```
+
+既定では自動調整を使用します。`adaptive-cwnd` と `pacing` が両方とも有効な場合、`--fixed-120` は接続ごとの目標を 120 Mbps に固定します。帯域幅を推定せず、ECN CE を受けても自動減速しません。上限は引き続き適用されます。設定はアップグレード後も保持され、`ssctl status` で確認できます。
 
 アップグレードするには、インストーラーをもう一度実行するだけです。稼働中のフローを最大 60 秒かけてドレインし、`skyline_cc` を再アタッチします。 新規インストール時の既定値は `cruise_pacing_gain = 1.10` です。アップグレード時は既存の設定が維持されます。`--reset-tuning` を指定すると、対象バージョンの既定値 17 項目が適用されます。設定ファイルを変更する場合は、先にバックアップを作成します。
 

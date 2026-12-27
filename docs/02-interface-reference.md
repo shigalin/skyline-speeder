@@ -196,6 +196,7 @@ operations. The default readable report is one view of it, not all of it -- for 
 | `enabled` | Whether the `skyline_cc` struct_ops is currently registered |
 | `generation` | Configuration generation counter; the double-buffer switching mechanism is described in `docs/03-design.md` section 11 |
 | `modules` | The subset of M1-M4 modules currently enabled |
+| `fixed_120_mbps` | Configured fixed-rate switch, false when omitted by older daemons. Effective only while attached with both `adaptive-cwnd` and `pacing`. |
 | `fallback_cc` | Name of the congestion control algorithm new connections use when skyline_cc is not enabled or has been removed |
 | `active_flows` | Number of connections currently using `skyline_cc` |
 | `tc_stats` | Packets, bytes and GSO packets the TC program has seen (`packets`/`bytes`/`gso_packets`; `gso_packets` counts skbs with `gso_segs > 1`, not segments). The TC program always fails open and never drops a packet |
@@ -221,8 +222,8 @@ operations. The default readable report is one view of it, not all of it -- for 
 | `delivered_packets` | **Not a packet count**: it adds `rate_sample.delivered` once per ACK, and the sampling intervals of neighbouring ACKs overlap, so it is about two orders of magnitude higher than the number of packets actually delivered (measured on 6.12.63: over the same 20 seconds it rose by 16,703,016 while the kernel's own `tp->delivered` rose by only 164,416, about 101 times). **Only usable to compare two runs of the same shape** (that is how the experiment matrix uses it; it is deliberately kept out of `RUN_FIELDS` in `analyze_results.py`), not as a traffic volume, and not as the denominator of any ratio. For the real volume look at the CONNECTIONS section of `ssctl flows`, which shows the kernel's byte counters |
 | `loss_events` | Number of loss events detected. Several RACK marks within one round count once (de-duplicated by whether `tp->delivered` advanced), so each ACK adds at most 1 and it can be divided directly by `ack_events` |
 | `state_transitions` | Number of STARTUP→CRUISE state switches |
-| `pacing_updates` | Number of times the pacing rate was recalculated |
-| `guardrail_hits` | Number of **rounds** in which the queue-delay/ECN guardrail fired (`flow->queue_clamped` set): at most once per flow per round, so divide it by `guardrail_rounds`, not by `ack_events`. Each firing also writes a type 9 event (section 8). In **0.4.x and earlier** this counter also included what is now `cwnd_cap_hits`: 0.4.x's `guardrail_hits` = 0.5.0's `guardrail_hits + cwnd_cap_hits`; a non-zero `guardrail_hits` with `guardrail_rounds` at 0 comes from such an old daemon |
+| `pacing_updates` | Number of pacing updates on ACKs |
+| `guardrail_hits` | Number of **rounds** with a queue-delay/ECN indication (observation only in fixed-rate mode) (`flow->queue_clamped` set): at most once per flow per round, so divide it by `guardrail_rounds`, not by `ack_events`. Each firing also writes a type 9 event (section 8). In **0.4.x and earlier** this counter also included what is now `cwnd_cap_hits`: 0.4.x's `guardrail_hits` = 0.5.0's `guardrail_hits + cwnd_cap_hits`; a non-zero `guardrail_hits` with `guardrail_rounds` at 0 comes from such an old daemon |
 | `hypothetical_early_loss` | An observation counter that increments in step with every `loss_events` count while the `early-loss` module is on -- it only counts and drives no decision (see `docs/03-design.md` section 5) |
 | `prr_adjustments` | Number of times the framework-level PRR reimplementation intervened -- with M2 on this should always be 0 (M2 bypasses this path); non-zero means the bypass logic is not working |
 | `guardrail_rounds` | Number of rounds in which the guardrail was checked: counted once each time a flow with M2 on enters a new round; the denominator of `guardrail_hits`. With M2 off the guardrail is not checked and neither counter moves |
@@ -404,10 +405,25 @@ the file have no effect; when downgrading to 0.5.0 or newer, first remove the ke
 
 ### 6.1 Top-level fields
 
+**Optional fixed-rate mode.** The default is adaptive. When
+`fixed_120_mbps = true` and both `adaptive-cwnd` and `pacing` are enabled, each
+connection targets 120 Mbps (15,000,000 bytes/s). The configured and socket
+rate caps may lower this value. A higher cap cannot raise the target. The
+window follows two smoothed RTTs at the capped rate after the initial window,
+subject to the configured packet limits and the kernel window clamp.
+The receiver window and TCP recovery still constrain actual delivery.
+
+The adaptive gain, bandwidth filter and loss compensation descriptions below
+apply to the model-based paths. In fixed-rate mode the sender skips delivery
+rate estimation. Queue-delay and CE events still update counters, with no
+automatic rate reduction. Existing configuration fields and defaults remain
+available in adaptive mode. See section 6 of `03-design.md`.
+
 | Field | Type | Description | Online override |
 |---|---|---|---|
 | `generation` | u32 | Configuration generation counter, must be non-zero; incremented automatically by every `enable`, `disable`, `set-`/`reset-module-config` and `set-`/`reset-rack-rto` (the DSCP marking and first-flight redundancy commands do not increment it: their configurations carry no generation number). The BPF side uses it to mark which generation of the configuration each connection is using (the old and new generations in type 11 events); preventing reads of half-old, half-new configuration relies on a separate sequence number, see `docs/03-design.md` section 11 | No (maintained internally) |
 | `enabled_modules` | string[] | The subset of M1-M4 modules enabled at startup, with values `early-loss`/`adaptive-cwnd`/`loss-classifier`/`pacing` | Yes (`ssctl enable`) |
+| `fixed_120_mbps` | bool | Opt in to 120 Mbps per TCP connection with M2 and M4. Defaults to `false` when absent. The installer can persist either choice independently of the 17 tuning fields. | No (restart after editing) |
 | `prr_pacing_enabled` | bool | Switch for the framework-level PRR reimplementation, independent of the four modules above -- in effect by default even when `enabled_modules` is empty (it corrects the problem that "bypassing the kernel's PRR leaves the baseline no longer like-for-like"; it is not an optional feature). With M2 on this path is never executed | Yes (`set-module-config`) |
 | `auto_pacing_enabled` | bool | The pacing rate cap used when M4 is off, equivalent to the kernel's default behaviour; an independent switch, with the same semantics as above | Yes (`set-module-config`) |
 | `fallback_cc` | string | Name of the congestion control algorithm new connections use when `skyline_cc` is not enabled or has been removed (written before every attach by enable, by `ssctl drain` and by the enable unit's ExecStop); must be an algorithm registered in the kernel, or a module `tcp_<name>` the kernel can load automatically, and must not be `skyline_cc` (drain writes it first and then unregisters skyline_cc; rejected from 0.5.2 on). The template value is `cubic`; `install.sh` substitutes the algorithm chosen by the boot-time sysctl configuration, in a configuration it creates and on every later run while the value is still its own choice -- a value set by hand is kept (see `DEPLOY.md` section 2.4) | No |
@@ -536,6 +552,7 @@ The `skyline_cc` module switches are a 32-bit mask on the BPF side:
 | 3 | `PACING` | M4 active pacing |
 | 4 | `PRR` | Framework-level PRR reimplementation, an independent switch (see `prr_pacing_enabled`) |
 | 5 | `AUTO_PACING` | The equivalent pacing cap when M4 is off, an independent switch (see `auto_pacing_enabled`) |
+| 6 | `FIXED_120_MBPS` | Use the fixed 120 Mbps target when both bits 1 and 3 are set. Controlled by `fixed_120_mbps`. |
 
 ## 8. Event codes and counters
 

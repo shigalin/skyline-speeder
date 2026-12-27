@@ -1254,6 +1254,7 @@ impl Daemon {
             enabled: self.runtime.is_some(),
             generation: self.config.generation,
             modules: self.config.enabled_modules.clone(),
+            fixed_120_mbps: self.config.fixed_120_mbps,
             fallback_cc: self.config.fallback_cc.clone(),
             active_flows,
             tc_stats,

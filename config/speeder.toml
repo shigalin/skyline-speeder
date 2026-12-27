@@ -14,6 +14,9 @@ prr_pacing_enabled = true
 # prr_pacing_enabled's comment -- same rationale, same independent-switch
 # shape). Set to false only for rollback/A-B comparison.
 auto_pacing_enabled = true
+# Opt in only with adaptive-cwnd and pacing. Target 120 Mbps per connection,
+# subject to hard caps, without bandwidth estimation or automatic backoff.
+fixed_120_mbps = false
 # Congestion control for new connections whenever skyline_cc is not attached:
 # every enable writes it before the attach, and `ssctl drain` and the enable
 # unit's ExecStop write it on the way out. It must be registered

@@ -79,6 +79,8 @@ enum skyline_feature {
      * skyline_apply_auto_pacing_rate().
      */
     SKYLINE_FEATURE_AUTO_PACING = 1U << 5,
+    /* Opt-in fixed target, effective only with both M2 and M4. */
+    SKYLINE_FEATURE_FIXED_120_MBPS = 1U << 6,
 };
 
 /* Two modes. STARTUP is the only transient state (bw estimate not yet
