@@ -145,7 +145,9 @@ sudo ssctl enable --all-off
 > sudo ssctl set-module-config --guardrail-gain 0.5
 > ```
 >
-> **The right way**: first check the current values with `ssctl flows` (the PARAMETERS IN FORCE section), then pass **every** parameter you want to keep, all together.
+> First check `ssctl flows` under **CONFIGURED MODULE TUNING** in fixed mode or **PARAMETERS IN FORCE** in adaptive mode.
+> Pass **every** parameter you want to keep together. A `false` value for `prr_pacing_enabled` or `auto_pacing_enabled` requires
+> `--disable-prr-pacing` or `--disable-auto-pacing`, respectively.
 > On a fresh install, the built-in defaults match the shipped file. Upgrades keep the existing configuration.
 > For example, a file with `cruise_pacing_gain = 1.25` keeps that value even if the new CLI defaults to 1.10.
 >
@@ -304,7 +306,7 @@ How command-line parameters map to the config file (replace `-` with `_` in the 
 > [!CAUTION]
 > From 0.5.0, a key in the wrong section, or a misspelt key, makes the `--validate-only` below fail outright, naming the section it belongs in; 0.4.x and earlier
 > **silently ignore** such keys, and `--validate-only` still passes. Whatever the version, after the restart check the values against the
-> PARAMETERS IN FORCE section of `sudo ssctl flows`.
+> PARAMETERS IN FORCE section of `sudo ssctl flows` (CONFIGURED MODULE TUNING in fixed mode).
 
 When you are done editing:
 
@@ -337,7 +339,7 @@ Every fractional parameter must be an ordinary number: values such as `nan` and 
 ### The right way to change parameters
 
 ```bash
-# 1. First see what is in force now (the PARAMETERS IN FORCE section)
+# 1. Check CONFIGURED MODULE TUNING in fixed mode or PARAMETERS IN FORCE in adaptive mode
 sudo ssctl flows
 
 # 2. Pass every value you want to keep, all together (this example only wants to loosen the guardrail to 0.9)

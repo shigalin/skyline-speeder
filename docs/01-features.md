@@ -110,7 +110,7 @@ The shipped defaults are tuned values; **most deployments should change nothing.
 |---|---|---|---|
 | [skyline_cc and its modules](#modules) | on, for every new TCP connection | sets window and pacing from measured bandwidth | `ssctl enable`, `ssctl drain` |
 | [Coefficients](#coefficients) | tuned values | gains, guardrail, caps, startup behaviour | `ssctl set-module-config` |
-| [Fixed rate](#fixed-rate) | off | targets 120 Mbps per TCP connection with M2 and M4 enabled | `--fixed-120` or `--no-fixed-120` at install or upgrade |
+| [Fixed rate](#fixed-rate) | off | targets 120 Mbps per TCP connection with M2 and M4 enabled. `ssctl flows` lists all 17 configured tuning values separately. | `--fixed-120` or `--no-fixed-120` at install or upgrade |
 | [First-flight redundancy](#first-flight-redundancy) | on | sends each connection's handshake and first 64 KiB twice | `ssctl set-redundancy` |
 | [Drift guard](#drift-guard) | on, every 5 s | keeps skyline_cc and `fq` in place | `[guard]` |
 | [Send buffer ceiling](#send-buffer-ceiling) | at least 64 MiB while attached | raises the most a TCP socket may buffer for sending | `[guard] tcp_wmem_max` |
@@ -157,9 +157,15 @@ retransmissions and stalls. The target remains subject to hard caps.
 Normal upgrades and tuning resets preserve this switch. Use `--no-fixed-120`
 to restore the adaptive algorithm. Manual file edits require a daemon restart.
 
+In fixed mode, `ssctl flows` shows the window minimum, initial value and cap
+alongside the pacing target. An initial value of zero leaves the kernel's
+initial window in place. *CONFIGURED MODULE TUNING* lists all 17 current
+`module_tuning` values, including adaptive settings that do not control the
+fixed sender. Use this list to preserve custom values with `set-module-config`.
+
 ### Coefficients
 
-Seventeen parameters change online with `ssctl set-module-config`, no restart. Each open connection picks the new values up at its next round boundary (about one RTT during continuous transfers) and starts its estimate over with them. `ssctl flows` shows them under *PARAMETERS IN FORCE*, one line per group:
+Seventeen parameters change online with `ssctl set-module-config`, no restart. Each open connection picks the new values up at its next round boundary (about one RTT during continuous transfers). In adaptive mode it starts its estimate over with them. `ssctl flows` groups adaptive values under *PARAMETERS IN FORCE* and lists the full set under *CONFIGURED MODULE TUNING* in fixed mode.
 
 | `ssctl flows` line | Flags, with defaults | What they set |
 |---|---|---|
@@ -172,7 +178,7 @@ Seventeen parameters change online with `ssctl set-module-config`, no restart. E
 | framework switches | `--disable-prr-pacing` `--disable-auto-pacing` | Used only with `adaptive-cwnd` or `pacing` off, to make that path behave like the kernel's own; leave them on |
 
 > [!CAUTION]
-> `set-module-config` is **absolute-overwrite**, not incremental: every parameter you leave out is reset to the CLI's built-in default, not to the value in your config file. Read the current values under *PARAMETERS IN FORCE* first and pass every one you want to keep; `ssctl reset-module-config` goes back to the config file.
+> `set-module-config` replaces **all 17 values**. Omitted parameters revert to the CLI's built-in defaults. Check `ssctl flows` first and pass every value you want to keep. Use `ssctl reset-module-config` to restore the values loaded from the config file.
 
 [docs/usage.md](usage.md) has each parameter's permitted range and four ready-made presets, including a "high random loss" preset for links that really do lose 10-20% at random.
 
@@ -326,6 +332,7 @@ From 0.5.0, a misspelt key or one in the wrong section fails `--validate-only`, 
 | volume | bytes sent and retransmitted by the connections listed, from the kernel's own counters |
 | the table | per connection: RTT, window in packets, the pacing rate skyline_cc set, the kernel's delivery-rate estimate, bytes sent and the retransmitted share of them |
 | PARAMETERS IN FORCE | the [coefficients](#coefficients) or [fixed rate](#fixed-rate) and caps, then the RTO bounds, DSCP marking and first-flight copies |
+| CONFIGURED MODULE TUNING | in fixed mode, all current parameter names and values from `status.module_tuning` |
 | window | the counters below run from the attach |
 | ack decisions | ACKs skyline_cc has acted on |
 | loss events | ACKs on which a loss was detected, as a share of ack decisions |

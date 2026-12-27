@@ -957,12 +957,16 @@ fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, m
                 tuning.max_pacing_mbps
             ),
         );
+        let initial = match tuning.initial_cwnd_packets {
+            0 => "kernel default".to_owned(),
+            packets => format!("{} packets", count(u64::from(packets))),
+        };
         page.row(
             mark,
             "congestion window",
             &format!(
-                "two smoothed RTTs, initial {} packets, cap {} packets",
-                tuning.initial_cwnd_packets,
+                "two smoothed RTTs, initial {initial}, min {} packets, cap {} packets",
+                count(u64::from(tuning.min_cwnd_packets)),
                 count(u64::from(tuning.max_cwnd_packets))
             ),
         );
@@ -1170,6 +1174,20 @@ fn parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus) {
         );
     } else {
         page.row(Mark::Off, "first-flight copies", &theme.dim("off"));
+    }
+
+    if fixed_120_selected(status) {
+        // set-module-config replaces every field. Keep the complete wire
+        // values separate from the settings that drive the fixed sender.
+        page.blank();
+        page.section("CONFIGURED MODULE TUNING");
+        if let Ok(serde_json::Value::Object(fields)) = serde_json::to_value(tuning) {
+            for (key, value) in fields {
+                page.line(&format!("   {key:<24} = {value}"));
+            }
+        } else {
+            page.line("   Module tuning unavailable.");
+        }
     }
 }
 
@@ -1798,7 +1816,36 @@ mod tests {
         config.modules.retain(|m| *m != Module::Pacing);
         let inactive = reply(config, Some(sample_flows()));
         assert!(status(&theme, &inactive).contains("configured"));
-        assert!(flows(&theme, &inactive).contains("startup exit"));
+        let report = flows(&theme, &inactive);
+        assert!(report.contains("startup exit"));
+        assert!(!report.contains("CONFIGURED MODULE TUNING"));
+    }
+
+    #[test]
+    fn fixed_flows_show_all_current_tuning_values() {
+        let mut state = healthy();
+        state.fixed_120_mbps = true;
+        state.module_tuning.min_cwnd_packets = 47;
+        state.module_tuning.initial_cwnd_packets = 0;
+        state.module_tuning.cruise_pacing_gain = 1.135;
+        state.module_tuning.prr_pacing_enabled = false;
+        let expected = serde_json::to_value(state.module_tuning).unwrap();
+
+        for enabled in [true, false] {
+            state.enabled = enabled;
+            let report = flows(&theme(), &reply(state.clone(), Some(sample_flows())));
+            let (_, tuning) = report.split_once("CONFIGURED MODULE TUNING").unwrap();
+            assert!(report.contains("min 47 packets"));
+            assert!(report.contains("initial kernel default"));
+            for (key, value) in expected.as_object().unwrap() {
+                assert!(
+                    tuning.lines().any(|line| line.split_once('=').is_some_and(
+                        |(name, shown)| name.trim() == key && shown.trim() == value.to_string()
+                    )),
+                    "missing or incorrect {key}"
+                );
+            }
+        }
     }
 
     /// `status` answers "has the host been taken over", and says nothing
