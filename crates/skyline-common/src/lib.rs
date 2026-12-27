@@ -129,12 +129,10 @@ pub struct AdaptiveCwndConfig {
     /// SKYLINE_MODE_CRUISE's pacing-rate gain -- the actual rate control once
     /// M4 is on.
     pub cruise_pacing_gain: f64,
-    /// Gain applied to both the cwnd target and the pacing rate for
-    /// the rest of a round in which the queue-delay/ECN guardrail trips --
-    /// the one signal Skyline Speeder still treats as genuine congestion. 0.0 = unset
-    /// (identity: guardrail only cancels the boost, gain stays neutral at
-    /// 1.0x). A value in `(0.0, 1.0)` makes this a real self-protective cut
-    /// instead of just a ceiling.
+    /// Baseline gain for the cwnd target and pacing during a guardrail
+    /// round. Adaptive CRUISE can ease the cut for ordinary queueing.
+    /// CE and severe queueing block that allowance. Zero means unset
+    /// and uses the same neutral gain as 1.0.
     #[serde(default)]
     pub guardrail_gain: f64,
 }
@@ -602,7 +600,7 @@ pub struct SkylineConfig {
     pub max_pacing_mbps: u64,
     pub max_cwnd_packets: u32,
     pub max_queue_delay_ms: u32,
-    /// Ratio of base RTT added to `max_queue_delay_ms` to form the actual
+    /// Ratio of base RTT compared with `max_queue_delay_ms` to form the actual
     /// queue-delay guardrail (see `bpf/skyline_cc.bpf.c`'s
     /// `skyline_max_queue_delay_us()`: `max(max_queue_delay_ms, base_rtt * this)`).
     /// 0.0 (the default) keeps the guardrail exactly at the fixed
@@ -771,8 +769,8 @@ impl SkylineConfig {
         if self.min_cwnd_packets < MIN_CWND_FLOOR {
             return Err(ConfigError::Invalid("min_cwnd_packets must be at least 4"));
         }
-        // skyline_set_cwnd_target() applies the cap first and the floor last;
-        // a floor above the cap would undo the cap on every ACK.
+        // Keep the configured range consistent. The kernel may still
+        // impose a lower per-socket ceiling.
         if self.min_cwnd_packets > self.max_cwnd_packets {
             return Err(ConfigError::Invalid(
                 "min_cwnd_packets must not exceed max_cwnd_packets",
@@ -2350,7 +2348,7 @@ mod tests {
         config.min_cwnd_packets = MIN_CWND_FLOOR - 1;
         assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));
 
-        // Above the cap the floor would undo the cap on every ACK.
+        // A configured floor above the configured cap is invalid.
         let mut config = base.clone();
         config.min_cwnd_packets = config.max_cwnd_packets + 1;
         assert!(matches!(config.validate(), Err(ConfigError::Invalid(_))));

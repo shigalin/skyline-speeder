@@ -143,9 +143,8 @@ enum Command {
         max_cwnd_packets: u32,
         #[arg(long, default_value_t = 70)]
         max_queue_delay_ms: u32,
-        /// Ratio of base RTT added to max-queue-delay-ms to form the actual
-        /// guardrail (max of the two). 0.0 keeps the guardrail exactly at
-        /// max-queue-delay-ms.
+        /// The delay threshold is the larger of max-queue-delay-ms and
+        /// this fraction of base RTT. Zero uses only max-queue-delay-ms.
         #[arg(long, default_value_t = 0.6, value_parser = finite)]
         max_queue_delay_ratio: f64,
         /// Aggressive initial window (packets). 0 leaves the kernel's
@@ -153,6 +152,7 @@ enum Command {
         #[arg(long, default_value_t = 100)]
         initial_cwnd_packets: u32,
         /// Floor under M2's BDP-derived cwnd target (packets), 4 or more.
+        /// The kernel window clamp takes precedence.
         /// Pacing still sets the send rate; this only keeps a thin flow's
         /// window large enough to recover from a loss without an RTO, and
         /// is where a short response restarts after one.
@@ -173,13 +173,12 @@ enum Command {
         /// SKYLINE_MODE_CRUISE's cwnd-target gain.
         #[arg(long, default_value_t = 3.0, value_parser = finite)]
         cruise_inflight_gain: f64,
-        /// SKYLINE_MODE_CRUISE's pacing-rate gain.
+        /// Baseline CRUISE pacing gain. Short queues can allow a higher gain.
         #[arg(long, default_value_t = 1.10, value_parser = finite)]
         cruise_pacing_gain: f64,
-        /// Gain applied to both cwnd and pacing for the rest of a round in
-        /// which the queue-delay/ECN guardrail trips. 0.0 keeps the
-        /// guardrail neutral (cancels the boost but never cuts below it);
-        /// a value below 1.0 makes it a real self-protective cut.
+        /// Baseline gain for cwnd and pacing during a queue or ECN guardrail
+        /// round. Adaptive CRUISE can ease an ordinary queue cut. CE and
+        /// severe queueing block that allowance. Both 0 and 1 are neutral.
         #[arg(long, default_value_t = 0.8, value_parser = finite)]
         guardrail_gain: f64,
         /// Ceiling on the measured per-flow loss rate to compensate for when

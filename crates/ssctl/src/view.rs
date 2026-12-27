@@ -990,10 +990,10 @@ fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, f
     let m4 = on(Module::Pacing);
 
     page.row(
-        if m2 { Mark::Good } else { Mark::Off },
+        if m4 { Mark::Good } else { Mark::Off },
         "pacing rate",
         &format!(
-            "cruise {:.2}x bw \u{00b7} startup {:.2}x bw \u{00b7} cap {} per flow",
+            "cruise base {:.2}x bw \u{00b7} startup {:.2}x bw \u{00b7} cap {} per flow",
             tuning.cruise_pacing_gain,
             tuning.startup_gain,
             theme.bold(&format!("{} Mb/s", tuning.max_pacing_mbps))
@@ -1011,16 +1011,23 @@ fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, f
         ),
     );
     if status.enabled && !m2 {
-        page.note("M2 is off: the kernel's own window control runs, these are not applied");
+        page.note("M2 is off. The adaptive window, startup gain and queue guardrail are inactive.");
     }
     page.row(
         if m2 { Mark::Good } else { Mark::Off },
         "queue guardrail",
         &format!(
-            "{} ms or {:.2}x base RTT, then gain {:.2}",
+            "max({} ms, {:.2}x base RTT), configured gain {:.2}",
             tuning.max_queue_delay_ms, tuning.max_queue_delay_ratio, tuning.guardrail_gain
         ),
     );
+    if m2 && m4 {
+        page.note(
+            "Adaptive CRUISE can boost pacing on short queues and ease ordinary queue cuts. \
+             This requires a positive delay threshold, cruise pacing > 1 and 0 < guardrail gain < 1. \
+             CE, severe queueing and TCP recovery block the extra gain.",
+        );
+    }
     page.row(
         if m3 { Mark::Good } else { Mark::Off },
         "loss compensation",
@@ -1030,7 +1037,7 @@ fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, f
         ),
     );
     page.row(
-        if m2 { Mark::Good } else { Mark::Off },
+        if m2 || m4 { Mark::Good } else { Mark::Off },
         "bandwidth estimate",
         &format!(
             "{} RTT window \u{00b7} min-RTT kept {} s",
@@ -1308,8 +1315,8 @@ fn decisions(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus) {
             );
         } else if metrics.guardrail_hits > 0 {
             page.note(
-                "queue delay or an ECN mark held a round's gain back to guardrail_gain \
-                 (events.jsonl: type 9)",
+                "The applied gain can vary. A hit records excess queue delay or an ECN mark \
+                 (events.jsonl: type 9).",
             );
         }
         page.row(
@@ -1821,7 +1828,8 @@ mod tests {
         assert!(summary.contains("M3 is configured"));
         let report = flows(&theme, &running);
         assert!(report.contains("fixed 120 Mb/s"));
-        assert!(!report.contains("held a round's gain"));
+        assert!(!report.contains("The applied gain can vary"));
+        assert!(!report.contains("Adaptive CRUISE"));
         assert!(!report.contains("startup exit"));
         assert!(!report.contains("framework switches"));
 
@@ -1834,8 +1842,18 @@ mod tests {
         assert!(report.contains("startup exit"));
         assert!(report.contains("framework switches"));
         assert!(report.contains("counted across module changes"));
-        assert!(!report.contains("held a round's gain"));
+        assert!(report.contains(&format!("{}  pacing rate", theme.mark(Mark::Off))));
+        assert!(!report.contains("The applied gain can vary"));
+        assert!(!report.contains("Adaptive CRUISE"));
         assert!(!report.contains("CONFIGURED MODULE TUNING"));
+
+        let mut pacing_only = healthy();
+        pacing_only.modules = vec![Module::Pacing];
+        let report = flows(&theme, &reply(pacing_only, Some(sample_flows())));
+        assert!(report.contains(&format!("{}  pacing rate", theme.mark(Mark::Good))));
+        assert!(report.contains(&format!("{}  bandwidth estimate", theme.mark(Mark::Good))));
+        assert!(report.contains(&format!("{}  queue guardrail", theme.mark(Mark::Off))));
+        assert!(!report.contains("Adaptive CRUISE"));
     }
 
     #[test]
@@ -2148,6 +2166,9 @@ mod tests {
     fn the_guardrail_and_the_cap_are_reported_apart() {
         let text = flows(&theme(), &reply(healthy(), Some(sample_flows())));
         assert!(text.contains("guardrail trips"), "{text}");
+        assert!(text.contains("configured gain 0.80"), "{text}");
+        assert!(text.contains("Adaptive CRUISE"), "{text}");
+        assert!(text.contains("The applied gain can vary"), "{text}");
         assert!(
             text.contains("0.80%  73 of 9,120 rounds (bar: 0-10%)"),
             "{text}"

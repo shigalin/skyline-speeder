@@ -410,6 +410,16 @@ the file have no effect; when downgrading to 0.5.0 or newer, first remove the ke
 
 ### 6.1 Top-level fields
 
+**Adaptive CRUISE.** When M2 and M4 run together in adaptive mode, the
+configured gains are baseline values. The bounded pacing and window
+allowances in section 6 of `03-design.md` can temporarily raise them.
+At the defaults, pacing can reach 1.30 times estimated bandwidth on short
+queues and 0.975 under ordinary queue protection. A fresh CE mark,
+severe queueing or TCP recovery suppresses the extra gain, including
+when the connection adopts a new configuration. With M2 enabled the
+lower of `max_cwnd_packets` and the kernel's window clamp takes precedence
+even over the initial window, the window floor and an undo after loss.
+
 **Optional fixed-rate mode.** The default is adaptive. When
 `fixed_120_mbps = true` and both `adaptive-cwnd` and `pacing` are enabled, each
 connection targets 120 Mbps (15,000,000 bytes/s). The configured and socket
@@ -433,7 +443,7 @@ available in adaptive mode. See section 6 of `03-design.md`.
 | `auto_pacing_enabled` | bool | The pacing rate cap used when M4 is off, equivalent to the kernel's default behaviour; an independent switch, with the same semantics as above | Yes (`set-module-config`) |
 | `fallback_cc` | string | Name of the congestion control algorithm new connections use when `skyline_cc` is not enabled or has been removed (written before every attach by enable, by `ssctl drain` and by the enable unit's ExecStop); must be an algorithm registered in the kernel, or a module `tcp_<name>` the kernel can load automatically, and must not be `skyline_cc` (drain writes it first and then unregisters skyline_cc; rejected from 0.5.2 on). The template value is `cubic`; `install.sh` substitutes the algorithm chosen by the boot-time sysctl configuration, in a configuration it creates and on every later run while the value is still its own choice -- a value set by hand is kept (see `DEPLOY.md` section 2.4) | No |
 | `max_pacing_mbps` | u64 | Hard cap on the pacing rate (Mbps); must not be 0 when the `pacing` module is enabled | Yes |
-| `max_cwnd_packets` | u32 | Hard cap on cwnd (packets), minimum 4 | Yes |
+| `max_cwnd_packets` | u32 | Configured hard cap on cwnd (packets), minimum 4. With M2 on, a lower kernel window clamp takes priority | Yes |
 | `max_queue_delay_ms` | u32 | Fixed base value of the queue-delay guardrail (milliseconds) | Yes |
 | `max_queue_delay_ratio` | f64 | Guardrail increment as a ratio of the base RTT; the actual guardrail = `max(max_queue_delay_ms, base RTT × this ratio)`, so that the guardrail widens automatically on high-RTT paths instead of sticking at a fixed number of milliseconds; `0.0` = no widening, always equal to `max_queue_delay_ms`. Must be a non-negative finite number (`nan`/`inf` rejected from 0.5.2 on) | Yes |
 | `initial_cwnd_packets` | u32 | Initial cwnd at connection setup (packets); `0` = do not override, use the kernel's own initial window; must not exceed `max_cwnd_packets` (from 0.5.2 on: the initial window is written before any ACK passes through the cap) | Yes |
@@ -449,8 +459,8 @@ available in adaptive mode. See section 6 of `03-design.md`.
 | `startup_growth_ratio` | f64 | Growth below this ratio counts as a plateau, range 0.0-1.0 |
 | `startup_gain` | f64 | The single gain in STARTUP, applied to both the cwnd target and the pacing rate, range 1.0-1000 |
 | `cruise_inflight_gain` | f64 | The cwnd-target gain in CRUISE, range 1.0-1000 -- deliberately looser than `cruise_pacing_gain`: cwnd only needs not to be the limiting factor, and the real rate limiter is pacing. After the base RTT rises under an active slowdown, the unclamped window gain is temporarily capped at 1.25 before loss compensation |
-| `cruise_pacing_gain` | f64 | The pacing-rate gain in CRUISE when M4 is on, range 1.0-1000. The default is 1.10 times estimated bandwidth before loss compensation and the guardrail |
-| `guardrail_gain` | f64 | The gain applied to both the cwnd target and the pacing rate when the queue-delay/ECN guardrail fires, range 0.0-1.0. Both 0 and 1 cancel acceleration. A gain strictly between them also permits a temporary cwnd ceiling when queueing persists and delivery drops sharply. At up to twice the delay threshold the trial requires a drop across the whole filter and can cut cwnd by at most 12.5%. A recovery probe lifts only the extra ceiling and requires two measured rounds to confirm the delivery gain (`docs/03-design.md` section 6) |
+| `cruise_pacing_gain` | f64 | The baseline pacing gain in CRUISE when M4 is on, range 1.0-1000. The default is 1.10 before loss compensation, the guardrail and the adaptive CRUISE allowance |
+| `guardrail_gain` | f64 | The baseline gain for cwnd and pacing when the queue-delay/ECN guardrail fires, range 0.0-1.0. Ordinary queueing can allow a smaller reduction in adaptive CRUISE. CE and severe queueing suppress that allowance. Both 0 and 1 cancel acceleration. A gain strictly between them also permits a temporary cwnd ceiling when queueing persists and delivery drops sharply. At up to twice the delay threshold the trial requires a drop across the whole filter and can cut cwnd by at most 12.5%. A recovery probe lifts only the extra ceiling and requires two measured rounds to confirm the delivery gain (`docs/03-design.md` section 6) |
 
 The floating-point fields in this section and the next must all be finite numbers: TOML can write `nan` and `inf`,
 which on the BPF side become 0 and the u32 maximum respectively, and in the status JSON become a `null` that no reader

@@ -20,7 +20,7 @@ max_queue_delay_ms = 70
 max_queue_delay_ratio = 0.6
 # See config/speeder.toml's comment: aggressive initial window.
 initial_cwnd_packets = 100
-# See config/speeder.toml's comment: floor under M2's cwnd target.
+# The kernel window clamp takes precedence over the M2 window floor.
 min_cwnd_packets = 32
 
 # The experiment matrix may override the defaults of these two sections per
@@ -42,7 +42,8 @@ startup_growth_ratio = 0.20
 startup_gain = 3.0
 cruise_inflight_gain = 3.0
 cruise_pacing_gain = 1.10
-# See config/speeder.toml's comment: queue-delay/ECN guardrail cut.
+# Baseline gain. Ordinary queueing in adaptive CRUISE can allow 0.975
+# pacing at the defaults. CE and severe queueing block the allowance.
 guardrail_gain = 0.8
 
 [loss_classifier]

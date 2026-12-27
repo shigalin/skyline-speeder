@@ -91,18 +91,19 @@ The fields fall into six categories:
 | Category | Representative fields | Consumers |
 |---|---|---|
 | Congestion/bandwidth estimates | `min_rtt_us`/`min_srtt_us`/`bw_bps`/`bw_samples[20]`/`next_round_delivered` | The underlying estimators shared by all modules |
-| State machine state | `mode` (STARTUP/CRUISE), `plateau_rounds`, `queue_clamped`, `drain_cwnd`, `rebase_rounds`, `rebase_cwnd` | M2 |
-| Loss-rate signal | `loss_rate_ppm`, `last_lost`, `last_loss_rate_delivered` | Consumed by M3; the computation itself is independent of `feature_mask` |
+| State machine state | `mode` (STARTUP/CRUISE), `plateau_rounds`, `queue_clamped`, `ce_round`, `drain_cwnd`, `rebase_rounds`, `rebase_cwnd` | M2 and the adaptive CRUISE allowance shared with M4 |
+| Loss-rate signal | `loss_rate_ppm`, `last_lost`, `last_loss_rate_delivered` | M3 uses the loss estimate for compensation. The ordinary-queue allowance checks it even with M3 off. The estimate is computed independently of `feature_mask` |
 | CUBIC growth core state (M2-off path only) | `w_max`, `epoch_start_ns`, `epoch_k_ms`, `tcp_cwnd`, `ack_cnt` | The framework layer's CUBIC growth core + the window cut when M2 is off |
-| PRR state (M2-off path only) | `prior_cwnd`, `prr_delivered`, `recovery_active` (the amount already sent is read from the kernel's `tp->prr_out`) | The framework layer's PRR implementation; bypassed entirely when M2 is on |
+| Recovery and PRR state | `prior_cwnd`, `prr_delivered`, `recovery_active` | PRR runs only with M2 off and reads the amount sent from `tp->prr_out`. Window undo uses `prior_cwnd` in both paths. With M2 and M4 on, `recovery_active` also suppresses the extra CRUISE gain |
 | Configuration copy | `config`, `config_seq` | Every coefficient this connection reads comes from this copy, which is updated only at connection start and on round boundaries (section 11) |
 
-The underlying estimators, updated continuously whatever the module switches: `min_rtt_us` (the lowest RTT seen; once
+The underlying estimators include `min_rtt_us` (the lowest RTT seen; once
 it has gone `min_rtt_window_s` without being refreshed, a larger new value may be accepted, so it does not cling to an
 old value after the path changes), `bw_bps` (the peak delivery rate over the most recent `bw_window_rtts` rounds in
 which a sample entered the filter, using only samples not limited by the application; besides the kernel marking
 "application-limited" when the application writes, `skyline_cc` also adds the mark on every ACK, see "Bandwidth
-estimate" in section 6), `next_round_delivered` (the delivery count at the start of this round).
+estimate" in section 6), and `next_round_delivered` (the delivery count at the start of this round).
+Fixed-rate mode skips bandwidth estimation but continues to track RTT and round boundaries.
 The first timed ACK whose packet was sent with a delivery count at or above that mark starts the next round.
 With continuous data this takes roughly one RTT. The bandwidth filter, loss estimate, STARTUP plateau check,
 guardrail and configuration updates share this boundary. The bandwidth filter advances only on measured rounds.
@@ -316,9 +317,10 @@ target packets = target bytes / packet size (MSS)
 
 The computed target is assigned to `tp->snd_cwnd` directly, without approaching it step by step through additive
 increase (consistent with BBR's design). cwnd only needs not to be the limiting factor (`cruise_inflight_gain` is
-deliberately looser than `cruise_pacing_gain`); the real rate limiter is M4's pacing rate. Anything above the hard
-ceiling `max_cwnd_packets` is cut straight to that value. The branch that has no bandwidth estimate yet and runs
-standard slow start (see below) is bound by this ceiling too -- since 0.5.0; before that the branch did not check the
+deliberately looser than `cruise_pacing_gain`); the real rate limiter is M4's pacing rate. M2 limits the window to
+the lower of `max_cwnd_packets` and the socket's `snd_cwnd_clamp`. The same limit applies to the initial window,
+slow start before an estimate is available, the post-RTO floor and the window returned by `undo_cwnd`.
+The slow-start branch has checked the configured ceiling since 0.5.0. Before that it did not check the
 ceiling, and since `tcp_slow_start()` adds the number of acknowledged packets to cwnd on every ACK whether or not cwnd
 is the limiting factor, the cwnd of a flow that was always application-limited, and so never had an estimate, would
 climb right past the ceiling (section 13).
@@ -327,8 +329,8 @@ climb right past the ceiling (section 13).
 4, the historically hard-coded `SKYLINE_MIN_CWND`). For a thin flow or one that is application-limited for long
 periods, `bandwidth estimate × base RTT` comes to only a few packets; with a window that small, after one packet is
 lost there are not enough packets behind it to produce SACK feedback, and recovery can come only from a tail loss
-probe or an RTO. The floor is applied **after** the hard ceiling and the guardrail clamp (the same order as the old
-fixed floor), and configuration validation ensures it does not exceed `max_cwnd_packets`. It does not change the
+probe or an RTO. The floor applies after the guardrail and before the final window cap. Configuration validation
+keeps the floor within `max_cwnd_packets`, but the kernel can impose a lower cap. The floor does not change the
 sending rate -- the rate is still set by pacing -- it only keeps cwnd from becoming the bottleneck for retransmission.
 The BPF side actually uses `max(min_cwnd_packets, 4)`; the neutral-baseline path with M2 off does not read this field
 and always uses the fixed 4-packet floor, so B1/B2 neutrality is unaffected.
@@ -354,15 +356,41 @@ and computes no reduction at all -- the most direct expression of the design pri
 information by default". The only thing that can still restrain a flow is the guardrail below.
 
 **Queue-delay/ECN guardrail**. Each round with M2 on, `flow->queue_clamped` is nonzero if queueing exceeds the
-threshold or a fresh ECN CE mark appears. The round's gain is then clamped to `guardrail_gain`. On pacing the
-guardrail gain replaces "mode gain × loss
-compensation factor" outright, and pacing rate = measured bandwidth × `guardrail_gain`. On the cwnd target the
-guardrail replaces only the mode gain. The clamped target is `BDP × guardrail_gain × remaining M3 factor`
+threshold or a fresh ECN CE mark appears. The baseline gain then becomes `guardrail_gain`. Before any CRUISE
+allowance or hard limits, pacing uses measured bandwidth × `guardrail_gain`, dropping the loss compensation
+factor. The window retains that compensation. Its baseline target is `BDP × guardrail_gain × remaining M3 factor`
 (section 7). Since BDP uses base RTT, this window can limit delivery below the pacing rate when RTT rises.
-A `guardrail_gain` in `(0.0, 1.0)` is a real active slowdown (pacing drops to that fraction of
-the measured bandwidth); `0.0` means only cancelling the speed-up without actively slowing down (the gain returns to a
-neutral 1.0). The first round with neither signal restores the pacing gain and clears the drain ceiling.
+A `guardrail_gain` in `(0.0, 1.0)` requests an active slowdown. Both `0.0` and `1.0` select a neutral
+gain of 1.0. The first round with neither signal restores the pacing gain and clears the drain ceiling.
 If the base RTT rose during a slowdown, the separate window growth limits below can still apply.
+
+**Adaptive CRUISE allowance.** This is part of the default model when
+M2 and M4 are both active, the delay threshold is positive, the cruise pacing
+gain exceeds one and the guardrail gain is strictly between zero and one. It uses the last
+two measured delivery peaks without changing the bandwidth filter.
+
+- With no clamp, queue delay at most half the threshold and a recent peak
+  at least 60% of the estimate, increase the pacing gain by twice its
+  configured excess over one, up to 0.20 extra. The default 1.10 can
+  reach 1.30. The higher of this and the loss-adjusted gain applies.
+- Under an ordinary clamp with smoothed loss below 3%, a peak reaching
+  75% of the estimate permits retaining just one eighth of the configured
+  reduction (0.975 at the defaults). For two lower peaks, require the
+  smaller to reach 75% of the larger and 30% of the estimate. Use up to
+  125% of the smaller peak, capped by that same ordinary allowance.
+- Use the allowance for both pacing and the window under the clamp. Size
+  the extra room for one smoothed RTT, up to twice the base RTT, within
+  the configured cruise window gain. Keep the existing baseline if it
+  is higher. Pacing and window caps retain priority.
+- A new CE indication and the round that records it, excess delay above
+  twice the threshold, all drain states, RTT rebasing, TCP recovery,
+  retransmission and loss samples, application limitation or a receive
+  window at least seven eighths full suppress the allowance. The sender
+  checks the live TCP state for CWR, Recovery or Loss even if a settings
+  change cleared the cached recovery flag. The regular M2 target still
+  runs in these states. The per-flow
+  CE flag occupies an existing alignment gap. The per-ACK gain is local
+  to the callback. Fixed-rate mode bypasses this logic entirely.
 
 Guardrail threshold = `max(max_queue_delay_ms, base RTT × max_queue_delay_ratio)`, so the threshold loosens
 automatically on high-RTT links (the same queueing delay is a smaller fraction of the base RTT); with
@@ -590,7 +618,7 @@ been created before it takes effect, and on many VPSes a "one-click speed-up" sc
 
 **Gain selection**: with M2 on and in STARTUP, `startup_gain`; in all other cases (M2 on and in CRUISE, or M2 off),
 `cruise_pacing_gain`. When the guardrail fires, `guardrail_gain` replaces the computed pacing gain for that
-round. M2 rechecks the trigger each round. The separate window ceiling in section 6 can span multiple rounds
+round, subject to the adaptive CRUISE allowance in section 6. M2 rechecks the trigger each round. The separate window ceiling in section 6 can span multiple rounds
 without raising the pacing gain. With M2 off, M4 has no guardrail.
 
 **pacing floor**: the pacing rate is no lower than "one minimum window per base RTT", i.e.
@@ -707,6 +735,12 @@ is reset to zero and starts over -- because many of the M2 state machine's decis
 allowing parameters to switch mid-round would produce contradictions such as "this round's window was computed with
 the old parameters, but the exit threshold is already the new one".
 
+The ACK that adopts a new configuration can itself report CE. Before resetting the model,
+the sender checks for marks since the previous guardrail decision. M2 processes any pending
+mark on that ACK under the new settings, once, even though the reset starts a fresh delivery
+round. With M2 disabled, the sender keeps the CE counter current so re-enabling M2 cannot
+replay old marks. Fixed-rate mode still records signals without changing its target.
+
 After that every ACK reads only its own copy, so however fast the daemon sends configurations (an `enable` and a
 `set-module-config` back to back in a script) and however long a connection has been idle, everything read within a
 round is the same complete configuration; if several were sent within one round, the next round boundary switches
@@ -791,8 +825,9 @@ rules are in `docs/02-interface-reference.md` sections 4, 6.8 and 9.
 
 **Counters**: `metrics` are per-CPU counters shared by all connections, accumulated since the attach. Guardrail
 triggers are counted per round (`guardrail_hits`, denominator `guardrail_rounds`), and cwnd hitting the ceiling per
-ACK (`cwnd_cap_hits`, denominator `ack_events`): the former means a congestion signal took effect, the latter only
-that the ceiling is in effect. 0.4.x combined both into one counter, `guardrail_hits`, both divided by the number of
+ACK (`cwnd_cap_hits`, denominator `ack_events`). The first counts a congestion signal, even in fixed mode.
+The second counts the configured cap, so a lower kernel clamp alone does not increment it.
+0.4.x combined both into one counter, `guardrail_hits`, both divided by the number of
 ACKs, so there was no telling which it was, and the magnitudes of the two can be very far apart. By arithmetic: for a
 flow at 200 ms RTT and 1 Gbit/s, the BDP is about 17,000 packets of 1448 bytes, which times a `cruise_inflight_gain`
 of 3.0 exceeds the default ceiling of 50,000; with one ACK every two packets that is about 40,000 ACKs per second,
@@ -868,7 +903,7 @@ Both generations share the cwnd gain being deliberately looser than the pacing g
 limiting factor, the real rate limiter is pacing, the same idea as BBR treating cwnd as a ceiling rather than the main
 means of rate control.
 
-`guardrail_gain` (0.8): when the guardrail fires, pacing drops to 80% of the measured bandwidth (for the cwnd target
+`guardrail_gain` (0.8): the baseline guardrail paces at 80% of the measured bandwidth (for the cwnd target
 see section 6); this is an engineering choice of initial value, and no dedicated experiment comparing several
 candidate values has been done yet.
 

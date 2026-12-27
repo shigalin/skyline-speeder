@@ -81,7 +81,7 @@ On a long-haul link that drops packets at random, for reasons that have nothing 
 - **Measure, then send.** Every round it measures the delivery rate and the base RTT, and on every ACK, loss recovery included, it sets the window to `bandwidth × base RTT × gain`. A lost packet never shrinks it.
 - **Compensate and pace.** A path that loses a fraction `p` of packets delivers only `1 - p` of what is sent, so the rate is scaled up by `1 / (1 - p)`, to a ceiling, and leaves evenly spaced through the `fq` qdisc rather than in bursts.
 - **Two phases.** STARTUP climbs quickly to the path's bandwidth; once the measured bandwidth stops growing, CRUISE holds it.
-- **One brake.** Only rising queueing delay and ECN marks count as congestion. Either one drops that round's rate below the measured bandwidth.
+- **Congestion protection.** Excess queueing delay and ECN CE marks trigger a guardrail. Adaptive CRUISE can ease an ordinary queue cut. CE and severe queueing block the extra gain.
 - **Short responses first.** Each connection's handshake and first 64 KiB go out twice, 10 ms apart, so one lost packet costs milliseconds instead of a retransmission timer, for about 64 KiB of extra traffic per connection.
 
 A Rust daemon, `skyline-speederd`, loads the BPF programs, which the kernel verifier checks at load, and changes coefficients online; `ssctl` is its command line. Every feature, with its default, its cost and its switch: [Configuration](#configuration). Each mechanism in detail: [docs/03-design.md](03-design.md).
@@ -109,7 +109,7 @@ The shipped defaults are tuned values; **most deployments should change nothing.
 | Feature | Default | What it does | Switch |
 |---|---|---|---|
 | [skyline_cc and its modules](#modules) | on, for every new TCP connection | sets window and pacing from measured bandwidth | `ssctl enable`, `ssctl drain` |
-| [Coefficients](#coefficients) | tuned values | gains, guardrail, caps, startup behaviour | `ssctl set-module-config` |
+| [Coefficients](#coefficients) | tuned values | baseline gains, adaptive CRUISE allowance, guardrail, caps and startup behaviour | `ssctl set-module-config` |
 | [Fixed rate](#fixed-rate) | off | targets 120 Mbps per TCP connection with M2 and M4 enabled. `ssctl flows` lists all 17 configured tuning values separately. | `--fixed-120` or `--no-fixed-120` at install or upgrade |
 | [First-flight redundancy](#first-flight-redundancy) | on | sends each connection's handshake and first 64 KiB twice | `ssctl set-redundancy` |
 | [Drift guard](#drift-guard) | on, every 5 s | keeps skyline_cc and `fq` in place | `[guard]` |
@@ -172,11 +172,17 @@ Seventeen parameters change online with `ssctl set-module-config`, no restart. E
 |---|---|---|
 | pacing rate | `--cruise-pacing-gain 1.10` `--startup-gain 3.0` `--max-pacing-mbps 1200` | The sending rate as a multiple of measured bandwidth in CRUISE and in STARTUP (the STARTUP gain applies to the window too), and a cap per connection in Mbit/s |
 | congestion window | `--initial-cwnd-packets 100` `--min-cwnd-packets 32` `--max-cwnd-packets 50000` `--cruise-inflight-gain 3.0` | The initial window (0 keeps the kernel's own), the window's floor and ceiling in packets, and how much may be in flight in CRUISE, as a multiple of bandwidth × base RTT |
-| queue guardrail | `--max-queue-delay-ms 70` `--max-queue-delay-ratio 0.6` `--guardrail-gain 0.8` | Queueing delay above the larger of 70 ms and 0.6 × base RTT, or a fresh ECN CE mark, sets the gain to 0.8. Persistent queueing with low delivery can temporarily limit the window. Recovery probes raise the window slightly and lift the extra limit only if delivery improves for two consecutive measured rounds. Gains of 0 and 1 only cancel the boost |
+| queue guardrail | `--max-queue-delay-ms 70` `--max-queue-delay-ratio 0.6` `--guardrail-gain 0.8` | Delay above the larger of 70 ms and 0.6 × base RTT, or a fresh ECN CE mark, selects the guardrail baseline. Persistent queueing with low delivery can temporarily limit the window. Recovery probes lift that limit only after two measured rounds confirm improvement. Gains of 0 and 1 only cancel the boost |
 | loss compensation | `--loss-inflation-max-ratio 0.10` | The highest loss rate compensated for (0-0.5): rate × 1 / (1 − p), so at most × 1.11 by default. With adaptive cwnd in CRUISE, compensation tapers off and returns in full if delivery falls below 95% of either the previous or the updated estimate, or if the estimate grows by more than 5%. With a one-round window, any drop below the previous estimate restores compensation |
 | bandwidth estimate | `--bw-window-rtts 12` `--min-rtt-window-s 30` | The filter tracks peak delivery over 12 measured rounds and the base RTT over 30 s. If the base RTT rises while the guardrail is active, the estimate is limited to the peak of the current flight and the last three measured rounds. With an active slowdown, cwnd growth also stays limited until the estimate settles for a full window without a clamp |
 | startup exit | `--startup-growth-ratio 0.20` `--startup-plateau-rtts 10` | STARTUP ends when the count reaches 10. A measured round with less than 20% growth adds one. Growth of at least 20% resets the count. A guardrail trip adds five after that check. Consecutive trips, a fresh ECN CE mark or queueing above twice the threshold end STARTUP immediately. Application-limited rounds skip the growth check |
 | framework switches | `--disable-prr-pacing` `--disable-auto-pacing` | Used only with `adaptive-cwnd` or `pacing` off, to make that path behave like the kernel's own; leave them on |
+
+With adaptive cwnd and pacing enabled, the gains shown by `ssctl flows` are configured baselines.
+At the defaults, short queues can raise the CRUISE pacing gain from 1.10 to 1.30. Ordinary queueing
+can allow 0.975 instead of 0.80 and extra window room. A fresh CE mark, delay above twice the
+threshold or TCP recovery blocks that allowance. The kernel window clamp takes precedence over
+the configured minimum. See [the adaptive model](03-design.md#6-m2-adaptive-cwnd).
 
 > [!CAUTION]
 > `set-module-config` replaces **all 17 values**. Omitted parameters revert to the CLI's built-in defaults. Check `ssctl flows` first and pass every value you want to keep. Use `ssctl reset-module-config` to restore the values loaded from the config file.
@@ -337,7 +343,7 @@ From 0.5.0, a misspelt key or one in the wrong section fails `--validate-only`, 
 | window | the counters below run from the attach |
 | ack decisions | ACKs skyline_cc has acted on |
 | loss events | ACKs on which a loss was detected, as a share of ack decisions |
-| guardrail trips | share of rounds with excess queueing or ECN marking since attach, including rounds before module changes. In fixed mode this is observation only. |
+| guardrail trips | Share of rounds with excess queueing or ECN marking since attach, including rounds before module changes. The counter records the signal. The gain can vary in adaptive mode. In fixed mode this is observation only. |
 | cwnd at the cap | ACKs after which the window sat at `max_cwnd_packets`: a limit, not congestion |
 | last 1m | the same three over the last minute: whether it is still going on |
 | mode switches | changes between STARTUP and CRUISE |

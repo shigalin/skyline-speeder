@@ -144,7 +144,7 @@ struct skyline_config {
     __u64 max_pacing_bps;
     __u32 max_cwnd_packets;
     __u32 max_queue_delay_us;
-    /* Ratio of base RTT added to max_queue_delay_us to form the actual
+    /* Fraction of base RTT compared with max_queue_delay_us for the actual
      * guardrail (max of the two) -- see skyline_max_queue_delay_us(). 0 keeps
      * the guardrail exactly at max_queue_delay_us.
      */
@@ -177,7 +177,7 @@ struct skyline_config {
      * disabled (inflation always exactly 1000 = 1.0x).
      */
     __u32 loss_inflation_max_permille;
-    /* Gain for the rest of a round in which flow->queue_clamped trips
+    /* Baseline gain for a round in which flow->queue_clamped trips
      * (queue-delay guardrail exceeded, or a fresh ECN CE mark) -- the one
      * signal Skyline Speeder still treats as genuine congestion. Only M2
      * evaluates the guardrail, so with M2 off this never applies. It takes
@@ -188,7 +188,8 @@ struct skyline_config {
      * loss inflation, which skyline_bdp_packets() still applies. 0 = unset
      * (identity: 1000 = 1.0x -- "stop inflating" but never an actual cut). A
      * value below 1000 makes the guardrail a real, self-protective cut
-     * instead of just a ceiling on the boost.
+     * instead of just a ceiling on the boost. Adaptive CRUISE can ease
+     * an ordinary queue cut, but never for CE or severe queueing.
      */
     __u32 guardrail_gain_permille;
     /* Floor under M2's BDP-derived cwnd target (skyline_set_cwnd_target()/
@@ -259,6 +260,9 @@ struct skyline_flow_state {
         /* M2 on: per-round growth ceiling while rebase_rounds is nonzero. */
         __u32 rebase_cwnd;
     };
+    /* A CE-marked round must keep its guardrail gain after the
+     * cumulative CE counter is sampled. Uses the ABI 9 alignment gap. */
+    __u32 ce_round;
     __u64 next_round_delivered;
     __u64 epoch_start_ns;
     /* PRR (RFC 6937) accounting, mirroring the kernel's own
@@ -295,11 +299,10 @@ struct skyline_flow_state {
     };
     /* 1 while inside a cwnd-reduction episode (from the first
      * TCP_CA_Recovery/TCP_CA_CWR/TCP_CA_Loss entry until the matching
-     * TCP_CA_Open/TCP_CA_Disorder exit). Only meaningful on the M2-off path:
-     * gates skyline_set_state()'s CUBIC-parity snap-to-ssthresh on episode exit
-     * (mirrors real CUBIC's tcp_end_cwnd_reduction()). With M2 on, cwnd is
-     * driven every ACK by skyline_set_cwnd_target() regardless of CA state, so
-     * there is nothing to restore on exit.
+     * TCP_CA_Open/TCP_CA_Disorder exit). With M2 off, gates the CUBIC
+     * snap-to-ssthresh on exit. With M2 on, suppresses extra CRUISE
+     * gain but leaves the normal cwnd target active. A configuration
+     * reset clears this flag, so the allowance also checks TCP's state.
      */
     __u32 recovery_active;
     /* EMA in parts per million (alpha=1/8, about 8 RTT) of this flow's
@@ -319,8 +322,8 @@ struct skyline_flow_state {
      * delay guardrail trips or a fresh ECN CE mark lands -- the only thing
      * still allowed to restrain a loss-tolerant flow. Consumed by
      * skyline_set_cwnd_target() and skyline_apply_pacing(), which use
-     * guardrail_gain_permille instead of the mode gain for the rest of the
-     * round. The trial can also cap cwnd at drain_cwnd. Clearing the
+     * guardrail_gain_permille as the baseline instead of the mode gain.
+     * The trial can also cap cwnd at drain_cwnd. Clearing the
      * guardrail ends that trial immediately. Only set while M2 is on.
      */
     __u32 queue_clamped;

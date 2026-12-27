@@ -168,8 +168,8 @@ sudo ssctl reset-module-config
 | Parameter | What it controls | Raising it | Lowering it | Default |
 |---|---|---|---|---:|
 | `--cruise-inflight-gain` | **The most it may send beyond the theoretical value in the steady phase** | Holds up better under heavy loss | Cannot get data out under heavy loss | `3.0` |
-| `--cruise-pacing-gain` | **The steady-phase sending rate as a multiple of the estimated bandwidth** | More aggressive; may build a queue | More conservative; lower throughput | `1.10` |
-| `--guardrail-gain` | **What fraction of the rate to drop to when real congestion is detected** (self-protection) | Cuts less; more aggressive | Cuts harder; safer | `0.8` |
+| `--cruise-pacing-gain` | **Baseline CRUISE pacing rate as a multiple of estimated bandwidth** | More aggressive, may build a queue | More conservative, lower throughput | `1.10` |
+| `--guardrail-gain` | **Baseline gain for queue or ECN protection** | Smaller reduction | Larger reduction for values above zero. Both 0 and 1 are neutral | `0.8` |
 | `--loss-inflation-max-ratio` | **The highest loss rate it compensates for** (up to 11% more at 0.10, twice as much at 0.5). With adaptive cwnd in CRUISE the boost tapers while delivery holds up | More compensation on random-loss links; on a congested bottleneck, the more it loses the more it sends | Less compensation; less likely to overload the link by itself | `0.10` |
 | `--max-queue-delay-ms` | **How many milliseconds of queueing delay count as congestion** | Slows down later; higher latency | Slows down sooner; lower latency | `70` |
 | `--startup-gain` | **How hard a new connection ramps up at the start** | Faster ramp-up; may overshoot | Slower ramp-up, steadier | `3.0` |
@@ -179,6 +179,10 @@ sudo ssctl reset-module-config
 | `--min-cwnd-packets` | **The window's floor**, in packets (takes effect only while `adaptive-cwnd` is on) | A low-traffic connection that loses a packet still has enough packets in its window to trigger fast recovery, instead of sitting and waiting for a timeout; a short response that times out also resends from this window instead of climbing up from 1 packet; the sending rate is still set by pacing, so this does not make it send faster | Back to the historical behaviour (4) | `32` |
 
 **No restart is needed.** Each connection adopts the new settings at its next round boundary, typically within one RTT during a continuous transfer.
+With adaptive cwnd and pacing, short queues can allow a 1.30 pacing gain at the defaults.
+Ordinary queueing can allow 0.975 instead of the configured 0.80. A guardrail hit counts a
+signal even when the gain varies. CE, severe queueing and TCP recovery block extra gain,
+including during a settings change. The kernel window clamp can override the configured floor.
 
 ### Four ready-made presets (copy and use)
 

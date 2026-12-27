@@ -28,9 +28,11 @@ fixed_120_mbps = false
 # is still its own choice. A value set by hand is never rewritten.
 fallback_cc = "cubic"
 max_pacing_mbps = 1200
+# With adaptive-cwnd, a lower kernel window clamp takes precedence, even
+# over the initial window, the minimum after an RTO and a window undo.
 max_cwnd_packets = 50000
 max_queue_delay_ms = 70
-# Ratio of base RTT added to max_queue_delay_ms to form the actual guardrail
+# Fraction of base RTT compared with max_queue_delay_ms for the guardrail
 # (max of the two -- see skyline_max_queue_delay_us() in bpf/skyline_cc.bpf.c), so
 # the guardrail still widens on higher-RTT paths instead of staying pinned to
 # the fixed floor. 70ms / 0.6 replaced 100ms / 1.0 after tuning on a
@@ -116,17 +118,17 @@ startup_gain = 3.0
 # (not enough window headroom, so after a loss waiting for the timeout was more
 # often the only way left); going up to 4.0 showed no further gain.
 cruise_inflight_gain = 3.0
-# CRUISE has no periodic pacing boost. With M4 on, 1.10 leaves 10% above
-# the bandwidth estimate before loss compensation and the guardrail.
+# CRUISE has no periodic pacing boost. With M4 on, the baseline is 1.10
+# times estimated bandwidth before loss compensation and the guardrail.
+# With M2 and M4 on, short queues can allow 1.30 at the defaults.
 # A smaller margin can slow growth when more capacity becomes available.
 cruise_pacing_gain = 1.10
-# The gain applied to both the cwnd target and the pacing rate when the
-# queue-delay/ECN guardrail trips -- the one real congestion signal Skyline
-# Speeder still accepts, so tripping it should not merely "stop accelerating"
-# (gain back to 1.0) but actively slow down. 0.8 = down to 80% of the measured
-# bandwidth, a starting value still to be validated by small experiments, not a
-# value proven optimal; 0.0 means only cancel the acceleration without slowing
-# down (gain back to 1.0). A gain strictly between 0 and 1 also allows
+# Baseline gain for the cwnd target and pacing on a guardrail hit.
+# With the defaults, ordinary queueing in adaptive CRUISE can allow
+# pacing at 0.975 times estimated bandwidth and extra window room.
+# CE or delay above twice the threshold blocks this allowance, leaving
+# the 0.8 baseline. Both 0 and 1 cancel the boost without an active cut.
+# A gain strictly between 0 and 1 also allows
 # a temporary cwnd ceiling if a queue persists and delivery drops sharply.
 # For moderate queueing the trial runs when the last sample supporting
 # half the estimate expires and can cut cwnd by at most 12.5%. While the ceiling is held,

@@ -378,13 +378,21 @@ static __always_inline __u64 skyline_rate_sample_bps(struct tcp_sock *tp,
  * just put in flow->config.
  */
 static __always_inline void skyline_reset_generation(struct skyline_flow_state *flow,
-                                                  struct tcp_sock *tp)
+                                                  struct tcp_sock *tp, bool switching)
 {
     flow->mode = SKYLINE_MODE_STARTUP;
     flow->plateau_rounds = 0;
     flow->prior_cwnd = tp->snd_cwnd;
     flow->w_max = tp->snd_cwnd;
-    flow->last_delivered_ce = tp->delivered_ce;
+    /* A live handoff already reached a round boundary. If CE is pending,
+     * let skyline_update_model() consume that boundary and the mark
+     * together on this ACK, before either counter is rebased. */
+    if (!switching || !(flow->config.feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) ||
+        flow->last_delivered_ce == tp->delivered_ce) {
+        flow->last_delivered_ce = tp->delivered_ce;
+        flow->next_round_delivered = tp->delivered;
+    }
+    flow->ce_round = 0;
     flow->last_loss_delivered = tp->delivered;
     flow->min_rtt_us = 0;
     flow->min_rtt_stamp_us = 0;
@@ -396,7 +404,6 @@ static __always_inline void skyline_reset_generation(struct skyline_flow_state *
 #pragma unroll
     for (int index = 0; index < SKYLINE_BW_SAMPLES; index++)
         flow->bw_samples[index] = 0;
-    flow->next_round_delivered = tp->delivered;
     flow->epoch_start_ns = bpf_ktime_get_ns();
     /* w_max == cwnd at this point (both just set above), so the correct
      * frozen K for this instant is 0 (see skyline_cubic_target()'s doc
@@ -959,7 +966,10 @@ static __always_inline bool skyline_update_model(struct sock *sk,
         flow->last_loss_rate_delivered = tp->delivered;
     }
 
-    if (new_round && (config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND)) {
+    if (!(config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND)) {
+        /* Re-enabling M2 must not replay marks from while it was off. */
+        flow->last_delivered_ce = tp->delivered_ce;
+    } else if (new_round) {
         __u64 queue_delay = skyline_queue_delay_us(tp, flow);
         __u64 max_queue_delay = skyline_max_queue_delay_us(flow, config);
         bool fresh_ce = tp->delivered_ce != flow->last_delivered_ce;
@@ -1073,6 +1083,7 @@ static __always_inline bool skyline_update_model(struct sock *sk,
         if (measured_round && flow->queue_clamped && !clamp_limited && !(can_drain && severe))
             skyline_drop_stale_peak(flow, config);
         flow->prior_round_bw_bps = flow->bw_bps;
+        flow->ce_round = fresh_ce;
         flow->last_delivered_ce = tp->delivered_ce;
     }
     return new_round;
@@ -1169,7 +1180,7 @@ static __always_inline void skyline_apply_auto_pacing_rate(struct sock *sk, stru
  * backstop for whatever else leaves the filter holding a rate far below what
  * the window already allows, so that a round M2 sized at min_cwnd packets is
  * never spread over seconds by pacing. It is applied after the guardrail's
- * gain, the same way skyline_set_cwnd_target() applies the cwnd floor last.
+ * gain, before the pacing caps, just as the window floor precedes its caps.
  * 32 packets of 1448 bytes over 85 ms is 4.4 Mbit/s, so on the paths this
  * controller targets it only binds when the estimate is broken.
  */
@@ -1189,8 +1200,7 @@ static __always_inline __u64 skyline_pacing_floor_bps(struct tcp_sock *tp,
     return (__u64)packets * max_t(__u32, tp->mss_cache, 1U) * 8ULL * USEC_PER_SEC / rtt_us;
 }
 
-/* The opt-in send budget applies per connection.
- * RTT only sizes the window. Congestion signals remain observable. */
+/* The socket clamp can be lower than even the configured window floor. */
 static __always_inline __u32 skyline_window_cap(struct tcp_sock *tp,
                                                const struct skyline_config *config)
 {
@@ -1199,6 +1209,8 @@ static __always_inline __u32 skyline_window_cap(struct tcp_sock *tp,
     return config->max_cwnd_packets ? min_t(__u32, config->max_cwnd_packets, cap) : cap;
 }
 
+/* The opt-in send budget applies per connection.
+ * RTT only sizes the window. Congestion signals remain observable. */
 static __always_inline void skyline_fixed_send(struct sock *sk, struct tcp_sock *tp,
                                               const struct skyline_config *config,
                                               bool initial)
@@ -1224,11 +1236,58 @@ static __always_inline void skyline_fixed_send(struct sock *sk, struct tcp_sock 
     tp->snd_cwnd = min_t(__u32, tp->snd_cwnd, cap);
 }
 
+/* Use the unchanged bandwidth filter for both pacing and the window.
+ * A zero allowance leaves the normal model in full control. */
+static __always_inline __u32 skyline_send_allowance(struct tcp_sock *tp,
+                                                   struct skyline_flow_state *flow,
+                                                   const struct rate_sample *sample)
+{
+    const struct skyline_config *config = &flow->config;
+    __u64 base = skyline_base_rtt_us(flow);
+    __u64 delay = skyline_queue_delay_us(tp, flow);
+    __u64 threshold = skyline_max_queue_delay_us(flow, config);
+    __u64 peak = max_t(__u64, flow->bw_samples[0], flow->bw_samples[1]);
+    __u32 guard = skyline_guardrail_gain(config);
+    __u32 cruise = config->cruise_pacing_permille;
+    __u32 gain = 0;
+
+    if (!base || !flow->bw_bps || !tp->mss_cache || !threshold ||
+        guard >= 1000U || cruise <= 1000U || flow->mode != SKYLINE_MODE_CRUISE ||
+        flow->queue_clamped > SKYLINE_CLAMP_NORMAL ||
+        flow->ce_round || tp->delivered_ce != flow->last_delivered_ce ||
+        flow->rebase_rounds || flow->recovery_active || sample->losses > 0 ||
+        sample->is_retrans || sample->is_app_limited ||
+        tp->write_seq - tp->snd_nxt < tp->mss_cache ||
+        (__u64)(tp->snd_nxt - tp->snd_una) * 8 >= (__u64)tp->snd_wnd * 7 ||
+        delay > 2 * threshold)
+        return 0;
+
+    /* Probe faster while the queue is short. With a shallow clamp
+     * keep most of the measured rate if a recent flight supports it. */
+    if (!flow->queue_clamped && delay <= threshold / 2 && peak >= flow->bw_bps * 3 / 5)
+        gain = cruise + min_t(__u32, 200U, (cruise - 1000U) * 2);
+    if (flow->queue_clamped && flow->loss_rate_ppm < 30000U) {
+        __u64 low = min_t(__u64, flow->bw_samples[0], flow->bw_samples[1]);
+        __u32 limit = 1000U - (1000U - guard) / 8;
+
+        if (peak >= flow->bw_bps * 3 / 4) {
+            gain = limit;
+        } else if (low * 4 >= peak * 3 && low * 10 >= flow->bw_bps * 3) {
+            /* A base-RTT clamp can itself explain two low rounds
+             * after the path clears. Test 25% above the lower one,
+             * never above the ordinary allowance. */
+            gain = min_t(__u64, limit, low * 1250 / flow->bw_bps);
+        }
+    }
+
+    return gain;
+}
+
 static __always_inline void skyline_apply_pacing(struct sock *sk,
                                              struct tcp_sock *tp,
                                              struct skyline_flow_state *flow,
                                              const struct skyline_config *config,
-                                             bool *paced, __u32 inflation)
+                                             bool *paced, __u32 inflation, __u32 allowance)
 {
     __u32 gain = config->cruise_pacing_permille;
     __u64 rate;
@@ -1264,15 +1323,17 @@ static __always_inline void skyline_apply_pacing(struct sock *sk,
      * outside M3/unset.
      */
     gain = gain * inflation / 1000U;
-    /* Guardrail wins: a tripped queue-delay/ECN clamp overrides both the
-     * mode gain above and the loss-inflation compensation just applied --
+    /* The guardrail baseline overrides both the mode gain above
+     * and the loss-inflation compensation just applied --
      * see flow->queue_clamped's doc comment in skyline_abi.h. 0 (unset) keeps
      * this at neutral (1.0x, cancels the boost but does not actively cut);
-     * a configured value below 1000 makes it a real reduction.
+     * a configured value below 1000 makes it a real reduction. Only
+     * ordinary queueing can retain a CRUISE allowance under this clamp.
      */
     if (flow->queue_clamped)
         gain = skyline_guardrail_gain(config);
 
+    gain = max_t(__u32, gain, allowance);
     rate = flow->bw_bps * gain / 1000U;
     floor_bps = skyline_pacing_floor_bps(tp, flow, config);
     if (rate < floor_bps)
@@ -1298,7 +1359,8 @@ static __always_inline void skyline_apply_pacing(struct sock *sk,
 static __always_inline void skyline_set_cwnd_target(struct tcp_sock *tp,
                                                 struct skyline_flow_state *flow,
                                                 const struct skyline_config *config,
-                                                __u32 acked, bool after_rto, __u32 inflation)
+                                                __u32 acked, bool after_rto, __u32 inflation,
+                                                __u32 allowance)
 {
     __u32 gain;
     __u32 target;
@@ -1324,10 +1386,8 @@ static __always_inline void skyline_set_cwnd_target(struct tcp_sock *tp,
          * get a bandwidth estimate and stay in this branch. The cap holds
          * here as it does on every other path (skyline_grow_cwnd() on the
          * M2-off path applies it after tcp_slow_start() too).
-         */
-        if (config->max_cwnd_packets && tp->snd_cwnd > config->max_cwnd_packets)
-            tp->snd_cwnd = config->max_cwnd_packets;
-        /* ...but not from the single packet an RTO leaves behind.
+         *
+         * Grow from the floor after an RTO, subject to the same cap.
          * tcp_enter_loss() sets snd_cwnd to packets_in_flight + 1 before
          * cong_control runs again, and a flow can spend its whole life in
          * this branch: a response that fits in its first flight goes out
@@ -1349,21 +1409,30 @@ static __always_inline void skyline_set_cwnd_target(struct tcp_sock *tp,
          */
         if (after_rto && tp->snd_cwnd < skyline_min_cwnd(config))
             tp->snd_cwnd = skyline_min_cwnd(config);
+        tp->snd_cwnd = min_t(__u32, tp->snd_cwnd, skyline_window_cap(tp, config));
         return;
     }
     gain = flow->mode == SKYLINE_MODE_STARTUP ? config->startup_gain_permille
                                           : config->cruise_inflight_permille;
-    /* The guardrail takes the mode gain's place here as it does for the
+    /* The guardrail sets the baseline here as it does for the
      * pacing rate, but skyline_bdp_packets() still multiplies in M3's loss
-     * inflation afterwards: the target uses the remaining M3 compensation,
-     * while the pacing rate is bw_bps x guardrail gain, without the
-     * inflation (see guardrail_gain_permille's doc comment in skyline_abi.h).
+     * inflation afterwards. Guarded pacing omits that compensation
+     * even when the CRUISE allowance raises the baseline gain.
      */
     if (flow->queue_clamped)
         gain = skyline_guardrail_gain(config);
     /* Leave a quarter BDP of headroom as the new estimate grows. */
     else if (flow->rebase_rounds && flow->mode == SKYLINE_MODE_CRUISE)
         gain = min_t(__u32, gain, 1250U);
+    if (flow->queue_clamped && allowance) {
+        /* A base-RTT window can still starve the pacer on a busy
+         * path. Cover at most two base RTTs and respect CRUISE. */
+        __u64 base = skyline_base_rtt_us(flow);
+        __u64 rtt = min_t(__u64, tp->srtt_us >> 3, base * 2);
+        __u64 window_gain = (__u64)allowance * rtt / max_t(__u64, base, 1);
+
+        gain = max_t(__u32, gain, min_t(__u64, window_gain, config->cruise_inflight_permille));
+    }
     target = skyline_bdp_packets(tp, flow, config, gain, inflation);
     if (flow->rebase_rounds)
         target = min_t(__u32, target, flow->rebase_cwnd);
@@ -1379,16 +1448,8 @@ static __always_inline void skyline_set_cwnd_target(struct tcp_sock *tp,
             cap += max_t(__u64, cap / 32, cap / 50 + 1);
         target = min_t(__u64, target, cap);
     }
-    tp->snd_cwnd = target;
-    if (config->max_cwnd_packets && tp->snd_cwnd > config->max_cwnd_packets)
-        tp->snd_cwnd = config->max_cwnd_packets;
-    /* Floor last, so it holds even against the guardrail's gain clamp above
-     * -- same ordering the fixed SKYLINE_MIN_CWND floor always had here.
-     * Userspace validation keeps min_cwnd_packets <= max_cwnd_packets, so
-     * this can never undo the cap just applied.
-     */
-    if (tp->snd_cwnd < skyline_min_cwnd(config))
-        tp->snd_cwnd = skyline_min_cwnd(config);
+    target = max_t(__u32, target, skyline_min_cwnd(config));
+    tp->snd_cwnd = min_t(__u32, target, skyline_window_cap(tp, config));
 }
 
 /* M2-off path only (B1/B2 neutrality) -- real CUBIC's growth curve plus its
@@ -1591,7 +1652,9 @@ void BPF_PROG(skyline_init, struct sock *sk)
         tp->snd_cwnd = flow->config.initial_cwnd_packets;
     if (skyline_fixed_mode(&flow->config))
         skyline_fixed_send(sk, tp, &flow->config, true);
-    skyline_reset_generation(flow, tp);
+    else if (flow->config.feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND)
+        tp->snd_cwnd = min_t(__u32, tp->snd_cwnd, skyline_window_cap(tp, &flow->config));
+    skyline_reset_generation(flow, tp, false);
     tp->snd_ssthresh = 0x7fffffffU;
     /* M4 turned off after the handshake ACK. Pace the first flight using
      * the initial window above instead of waiting for another ACK. */
@@ -1639,7 +1702,7 @@ void BPF_PROG(skyline_cong_control, struct sock *sk, __u32 ack, int flag,
             tcp_reno_cong_avoid(sk, ack, sample->acked_sacked > 0 ? (__u32)sample->acked_sacked : 0U);
             return;
         }
-        skyline_reset_generation(flow, tp);
+        skyline_reset_generation(flow, tp, false);
     } else if (skyline_round_reached(sample, flow->next_round_delivered)) {
         /* A newer configuration is adopted only here, at a round boundary,
          * so that no round runs on a mix of two. If several were published
@@ -1652,7 +1715,7 @@ void BPF_PROG(skyline_cong_control, struct sock *sk, __u32 ack, int flag,
             __u32 prior_mode = flow->mode;
 
             if (skyline_adopt_config(sk, flow, &paced)) {
-                skyline_reset_generation(flow, tp);
+                skyline_reset_generation(flow, tp, true);
                 skyline_emit(sk, SKYLINE_EVENT_GENERATION_SWITCH, prior_mode,
                          old_generation, flow->config.generation);
             }
@@ -1691,15 +1754,22 @@ void BPF_PROG(skyline_cong_control, struct sock *sk, __u32 ack, int flag,
         paced = true;
     } else {
         __u32 inflation = 1000U;
+        __u32 allowance = 0;
 
         /* Share the updated loss estimate between pacing and cwnd on this ACK. */
         if (flow->bw_bps && (config->feature_mask & (SKYLINE_FEATURE_ADAPTIVE_CWND | SKYLINE_FEATURE_PACING)))
             inflation = skyline_loss_inflation_permille(flow, config);
-        skyline_apply_pacing(sk, tp, flow, config, &paced, inflation);
+        /* A configuration change resets recovery_active, but cannot end
+         * TCP recovery. Gate only the extra CRUISE allowance here. */
+        if ((config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) &&
+            (config->feature_mask & SKYLINE_FEATURE_PACING) &&
+            icsk->icsk_ca_state < TCP_CA_CWR)
+            allowance = skyline_send_allowance(tp, flow, sample);
+        skyline_apply_pacing(sk, tp, flow, config, &paced, inflation, allowance);
 
         if (config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) {
             skyline_set_cwnd_target(tp, flow, config, sample->acked_sacked,
-                                    icsk->icsk_ca_state == TCP_CA_Loss, inflation);
+                                    icsk->icsk_ca_state == TCP_CA_Loss, inflation, allowance);
         } else if (icsk->icsk_ca_state == TCP_CA_CWR || icsk->icsk_ca_state == TCP_CA_Recovery) {
             /* The kernel's own split (tcp_cong_control()): PRR while a
              * reduction is under way -- CWR and Recovery -- and growth
@@ -1765,7 +1835,7 @@ __u32 BPF_PROG(skyline_undo_cwnd, struct sock *sk)
     if (!flow)
         return reno;
     restored = max_t(__u32, flow->prior_cwnd, reno);
-    if (skyline_fixed_mode(&flow->config))
+    if (flow->config.feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND)
         restored = min_t(__u32, restored, skyline_window_cap(skyline_tcp_sk(sk), &flow->config));
     /* The kernel only calls .undo_cwnd() when it has decided a prior
      * reduction was spurious (typically proven by a later DSACK) and is
