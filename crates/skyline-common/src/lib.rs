@@ -2159,23 +2159,22 @@ mod tests {
         }
     }
 
+    fn edit_config(helper: &str, arg: &str, input: &str) -> String {
+        let installer = include_str!("../../../install.sh");
+        let start = installer.find(&format!("{helper}() {{")).unwrap();
+        let end = start + installer[start..].find("\n}").unwrap() + 2;
+        let script = format!("{}\n{helper} \"$1\" - <<<\"$2\"", &installer[start..end]);
+        let result = std::process::Command::new("bash")
+            .args(["-euc", &script, "test", arg, input])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        String::from_utf8(result.stdout).unwrap()
+    }
+
     #[test]
     fn installer_switches_fixed_120_without_changing_other_settings() {
-        let installer = include_str!("../../../install.sh");
-        let start = installer.find("set_fixed_120() {").unwrap();
-        let end = start + installer[start..].find("\n}").unwrap() + 2;
-        let script = format!(
-            "{}\nset_fixed_120 \"$1\" - <<<\"$2\"",
-            &installer[start..end]
-        );
-        let edit = |value: &str, input: &str| {
-            let result = std::process::Command::new("bash")
-                .args(["-euc", &script, "test", value, input])
-                .output()
-                .unwrap();
-            assert!(result.status.success());
-            String::from_utf8(result.stdout).unwrap()
-        };
+        let edit = |value: &str, input: &str| edit_config("set_fixed_120", value, input);
         let template = include_str!("../../../config/speeder-guest.toml");
         let legacy = template.replace("fixed_120_mbps = false\n", "");
         for input in [template, &legacy] {
@@ -2217,20 +2216,8 @@ mod tests {
         let custom: ModuleTuningConfig = custom.try_into().unwrap();
         custom.apply_to(&mut host);
         let input = toml::to_string(&host).unwrap();
-        let installer = include_str!("../../../install.sh");
-        let start = installer.find("reset_tuning() {").unwrap();
-        let end = start + installer[start..].find("\n}").unwrap() + 2;
-        let script = format!(
-            "{}\nreset_tuning \"$1\" - <<<\"$2\"",
-            &installer[start..end]
-        );
-        let result = std::process::Command::new("bash")
-            .args(["-euc", &script, "test", template, &input])
-            .output()
-            .unwrap();
-        assert!(result.status.success());
-        let actual =
-            SkylineConfig::from_toml(std::str::from_utf8(&result.stdout).unwrap()).unwrap();
+        let output = edit_config("reset_tuning", template, &input);
+        let actual = SkylineConfig::from_toml(&output).unwrap();
         tuning.apply_to(&mut host);
         assert_eq!(
             toml::Value::try_from(&actual).unwrap(),

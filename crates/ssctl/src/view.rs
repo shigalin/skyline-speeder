@@ -269,12 +269,15 @@ pub fn status(theme: &Theme, response: &Response) -> String {
         &status.fallback_cc,
     );
 
+    let fixed = status.enabled && fixed_120_selected(status);
     let mut modules = String::new();
     for module in ALL_MODULES {
         // Same rule as PARAMETERS in the flows report: a tick means "acting
         // on your traffic now", so a module that is switched on while
         // nothing is attached is not ticked.
-        let on = status.enabled && status.modules.contains(&module);
+        let on = status.enabled
+            && status.modules.contains(&module)
+            && !(fixed && module == Module::LossClassifier);
         let text = format!(
             "{} {}",
             theme.mark(if on { Mark::Good } else { Mark::Off }),
@@ -291,12 +294,15 @@ pub fn status(theme: &Theme, response: &Response) -> String {
     }
     page.row(Mark::Info, "modules", &modules);
     if status.fixed_120_mbps {
-        if fixed_120_selected(status) && status.enabled {
+        if fixed {
             page.row(
                 Mark::Info,
                 "send mode",
                 "fixed 120 Mb/s per flow, subject to hard caps",
             );
+            if status.modules.contains(&Module::LossClassifier) {
+                page.note("M3 is configured but fixed mode skips loss compensation.");
+            }
         } else {
             page.row(
                 Mark::Off,
@@ -941,9 +947,9 @@ fn flow_row(theme: &Theme, flow: &FlowRow, peer_width: usize) -> String {
     )
 }
 
-fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, m2: bool, m3: bool) {
-    let tuning = &status.module_tuning;
-    if fixed_120_selected(status) {
+fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, fixed: bool) {
+    let tuning: &ModuleTuningConfig = &status.module_tuning;
+    if fixed {
         let mark = if status.enabled {
             Mark::Good
         } else {
@@ -978,6 +984,11 @@ fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, m
     if status.fixed_120_mbps {
         page.note("Fixed 120 Mb/s is inactive without both adaptive-cwnd and pacing.");
     }
+    let on = |module: Module| status.enabled && status.modules.contains(&module);
+    let m2 = on(Module::AdaptiveCwnd);
+    let m3 = on(Module::LossClassifier);
+    let m4 = on(Module::Pacing);
+
     page.row(
         if m2 { Mark::Good } else { Mark::Off },
         "pacing rate",
@@ -1039,25 +1050,6 @@ fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, m
             tuning.startup_plateau_rtts
         ),
     );
-}
-
-/// The coefficients the daemon is running right now, grouped by what they
-/// do rather than by which table of the configuration file they come from.
-fn parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus) {
-    let tuning: &ModuleTuningConfig = &status.module_tuning;
-    // A module that is switched on but not attached applies to nothing, so
-    // it is not ticked: the mark means "this is acting on your traffic".
-    let on = |module: Module| status.enabled && status.modules.contains(&module);
-    let m2 = on(Module::AdaptiveCwnd);
-    let m3 = on(Module::LossClassifier);
-    let m4 = on(Module::Pacing);
-
-    if status.enabled {
-        page.section("PARAMETERS IN FORCE");
-    } else {
-        page.section("PARAMETERS (CONFIGURED, NOT IN FORCE)");
-    }
-    send_parameters(page, theme, status, m2, m3);
     let framework = format!(
         "{} PRR pacing   {} kernel-equivalent pacing cap   {} M4 pacing",
         theme.mark(if status.enabled && tuning.prr_pacing_enabled {
@@ -1073,6 +1065,18 @@ fn parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus) {
         theme.mark(if m4 { Mark::Good } else { Mark::Off }),
     );
     page.row(Mark::Info, "framework switches", &framework);
+}
+
+/// The coefficients the daemon is running right now, grouped by what they
+/// do rather than by which table of the configuration file they come from.
+fn parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus) {
+    let fixed = fixed_120_selected(status);
+    if status.enabled {
+        page.section("PARAMETERS IN FORCE");
+    } else {
+        page.section("PARAMETERS (CONFIGURED, NOT IN FORCE)");
+    }
+    send_parameters(page, theme, status, fixed);
 
     // Dynamic RTO and DSCP marking act on traffic whether skyline_cc is
     // attached or not -- `drain` stops neither -- so unlike the rows above
@@ -1176,12 +1180,12 @@ fn parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus) {
         page.row(Mark::Off, "first-flight copies", &theme.dim("off"));
     }
 
-    if fixed_120_selected(status) {
+    if fixed {
         // set-module-config replaces every field. Keep the complete wire
         // values separate from the settings that drive the fixed sender.
         page.blank();
         page.section("CONFIGURED MODULE TUNING");
-        if let Ok(serde_json::Value::Object(fields)) = serde_json::to_value(tuning) {
+        if let Ok(serde_json::Value::Object(fields)) = serde_json::to_value(status.module_tuning) {
             for (key, value) in fields {
                 page.line(&format!("   {key:<24} = {value}"));
             }
@@ -1297,8 +1301,11 @@ fn decisions(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus) {
                 &format!("of {} rounds", count(metrics.guardrail_rounds)),
             ),
         );
-        if metrics.guardrail_hits > 0 && fixed_120_selected(status) {
-            page.note("Queue delay and ECN marks are recorded without reducing the fixed target.");
+        if metrics.guardrail_hits > 0 && status.fixed_120_mbps {
+            page.note(
+                "Queue delay and ECN marks are counted across module changes. \
+                 In fixed mode they do not reduce the target (events.jsonl: type 9).",
+            );
         } else if metrics.guardrail_hits > 0 {
             page.note(
                 "queue delay or an ECN mark held a round's gain back to guardrail_gain \
@@ -1805,19 +1812,29 @@ mod tests {
     fn fixed_mode_reports_the_effective_path() {
         let theme = theme();
         let mut config = healthy();
+        config.modules.push(Module::LossClassifier);
         config.fixed_120_mbps = true;
         let running = reply(config.clone(), Some(sample_flows()));
-        assert!(status(&theme, &running).contains("fixed 120 Mb/s"));
+        let summary = status(&theme, &running);
+        assert!(summary.contains("fixed 120 Mb/s"));
+        assert!(summary.contains(&format!("{} M3 loss-classifier", theme.mark(Mark::Off))));
+        assert!(summary.contains("M3 is configured"));
         let report = flows(&theme, &running);
         assert!(report.contains("fixed 120 Mb/s"));
         assert!(!report.contains("held a round's gain"));
         assert!(!report.contains("startup exit"));
+        assert!(!report.contains("framework switches"));
 
         config.modules.retain(|m| *m != Module::Pacing);
         let inactive = reply(config, Some(sample_flows()));
         assert!(status(&theme, &inactive).contains("configured"));
+        assert!(status(&theme, &inactive)
+            .contains(&format!("{} M3 loss-classifier", theme.mark(Mark::Good))));
         let report = flows(&theme, &inactive);
         assert!(report.contains("startup exit"));
+        assert!(report.contains("framework switches"));
+        assert!(report.contains("counted across module changes"));
+        assert!(!report.contains("held a round's gain"));
         assert!(!report.contains("CONFIGURED MODULE TUNING"));
     }
 

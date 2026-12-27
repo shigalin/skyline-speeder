@@ -264,6 +264,14 @@ events remain available for observation. The window can vary with RTT, MSS
 and hard limits. Each connection has an independent budget. On slower or
 shared paths this can lead to long queues, retransmissions and stalls.
 
+The flow discards the fixed rate when it adopts a configuration that ends
+fixed pacing, including between the handshake ACK and `init`. With M4 still
+on, a lower cap can limit the rate immediately. Raising a binding cap can
+release it. Unrelated module changes leave a lower measured rate alone.
+If the handshake ACK used fixed pacing and M4 turns off before `init`,
+automatic pacing uses the initial window for the first flight when enabled
+and SRTT is available.
+
 **Model-based operation (default).** The following logic applies when the
 fixed-rate path is inactive. Changing the 17 tuning parameters leaves the
 mode selection intact.
@@ -665,7 +673,7 @@ only a loss-rate signal and the compensation factor derived from it, consumed by
 framework layer's PRR and CUBIC growth core run only with M2 off and auto-pacing only with M4 off, keeping the neutral
 baseline; M1 is an active tuning layer that coexists with CC selection but is logically independent (tier-1 sysctl +
 tier-2 dynamic RTO). M2/M3/M4 and the framework layer are switched on and off by the bit mask `feature_mask` in the
-configuration (six bits, see `docs/02-interface-reference.md` section 7); M1 tier-2, first-flight redundancy and the
+configuration (seven bits including fixed pacing, see `docs/02-interface-reference.md` section 7); M1 tier-2, first-flight redundancy and the
 guard are each controlled by their own configuration section and commands, and are not in this bit mask.
 
 A quick reference of the configuration fields behind the four module switches is in `docs/02-interface-reference.md`

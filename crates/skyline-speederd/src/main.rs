@@ -25,7 +25,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -44,6 +44,9 @@ struct Arguments {
     /// Load every BPF object through the kernel verifier, then detach it.
     #[arg(long, requires = "validate_only")]
     verify_bpf: bool,
+    /// Verify the installer's staged objects before replacing the installed ones.
+    #[arg(long, requires = "verify_bpf")]
+    staged_bpf_dir: Option<PathBuf>,
 }
 
 struct BpfRuntime {
@@ -83,7 +86,7 @@ impl BpfRuntime {
         // happened to be. `Request::Enable` raises it to skyline_cc only after
         // the attach succeeds.
         set_default_congestion_control(&config.fallback_cc)?;
-        let (mut cc_object, struct_ops_map) = load_cc_object(&cc_path)?;
+        let (mut cc_object, struct_ops_map) = load_cc_object(&cc_path, config.fixed_120_mbps)?;
         let mut runtime = Self {
             objects: Vec::new(),
             links: Vec::new(),
@@ -949,14 +952,12 @@ fn struct_ops_map_for_kernel() -> &'static str {
 /// after the section itself.
 const ABI_SECTION: &str = ".rodata.abi";
 
-/// The ABI skyline_cc.bpf.o was built for, read from the file before anything
-/// is loaded: the initial value of its `.rodata.abi` map. None for an object
-/// from before the section existed.
-fn object_abi_version(object: &OpenObject) -> Option<u32> {
+/// Word zero is the ABI version. Older ABI 9 objects lack the feature word.
+fn object_abi_word(object: &OpenObject, index: usize) -> Option<u32> {
     let map = object
         .maps()
         .find(|map| map.name() == OsStr::new(ABI_SECTION))?;
-    let bytes = map.initial_value()?.get(..4)?;
+    let bytes = map.initial_value()?.chunks_exact(4).nth(index)?;
     Some(u32::from_ne_bytes(bytes.try_into().ok()?))
 }
 
@@ -989,9 +990,18 @@ fn check_object_abi(path: &Path, version: Option<u32>) -> Result<()> {
 /// never reaches a kernel that would reject it. An object from before
 /// `skyline_cc_txs` existed has `skyline_cc` alone, which is then the one on
 /// any kernel.
-fn load_cc_object(path: &Path) -> Result<(Object, &'static str)> {
+fn load_cc_object(path: &Path, fixed_120_mbps: bool) -> Result<(Object, &'static str)> {
     let mut object = open_object(path)?;
-    check_object_abi(path, object_abi_version(&object))?;
+    check_object_abi(path, object_abi_word(&object, 0))?;
+    // M2 and M4 can be enabled later without reloading the object.
+    if fixed_120_mbps
+        && object_abi_word(&object, 1).unwrap_or(0) & FeatureMask::FIXED_120_MBPS.bits() == 0
+    {
+        bail!(
+            "{} does not support fixed_120_mbps: install the matching BPF objects in runtime.bpf_dir",
+            path.display()
+        );
+    }
     let mut wanted = struct_ops_map_for_kernel();
     if !object
         .maps()
@@ -1012,19 +1022,86 @@ fn load_cc_object(path: &Path) -> Result<(Object, &'static str)> {
     Ok((object, wanted))
 }
 
-fn verify_bpf_objects(config: &SkylineConfig) -> Result<()> {
-    for name in ["skyline_cc", "skyline_policy", "skyline_tc"] {
-        let path = config.runtime.bpf_dir.join(format!("{name}.bpf.o"));
-        if name == "skyline_cc" {
-            // The same map a start would create, so the verifier sees the
-            // programs this kernel will actually run.
-            let (object, map) = load_cc_object(&path).with_context(|| format!("verify {name}"))?;
-            eprintln!("{name}: loaded with struct_ops map {map}");
-            drop(object);
-            continue;
+fn mount_id(path: &Path) -> Option<u64> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).ok()?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+// A directory bind mount sees the replacement. A hard link or a separate
+// mount over one file keeps the old object, even with the same file inode.
+fn same_entry(dir: &Path, target: &Path, name: &OsStr) -> bool {
+    if dir == target {
+        return true;
+    }
+    let (Ok(a), Ok(b)) = (dir.metadata(), target.metadata()) else {
+        return false;
+    };
+    if a.dev() != b.dev() || a.ino() != b.ino() {
+        return false;
+    }
+    // O_NOFOLLOW must apply to the file, not a symlink naming its directory.
+    let file = dir.join(name);
+    matches!(file.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
+        || mount_id(&dir.join(".")).is_some_and(|id| mount_id(&file) == Some(id))
+}
+
+// The installer has created the directories. Let the kernel resolve parents,
+// following only the final symlink here, up to the entry install replaces.
+fn uses_staged_bpf(live: &Path, file: &str) -> bool {
+    let dest = Path::new("/opt/skyline-speeder/bpf");
+    let name = OsStr::new(file);
+    let mut path = live.join(name);
+    // Check the kernel's link limit across the entire path, including parents.
+    // The destination file itself may not exist until installation.
+    if live != dest
+        && path
+            .metadata()
+            .is_err_and(|e| e.kind() != ErrorKind::NotFound)
+    {
+        return false;
+    }
+    for _ in 0..=40 {
+        let Some(dir) = path.parent() else { break };
+        if path.file_name() == Some(name) && same_entry(dir, dest, name) {
+            return true;
         }
-        let object = load_object(&path).with_context(|| format!("verify {name}"))?;
-        drop(object);
+        let Ok(link) = path.read_link() else { break };
+        let raw = link.as_os_str().as_encoded_bytes();
+        if raw.ends_with(b"/") || raw.ends_with(b"/.") {
+            break;
+        }
+        path = dir.join(link);
+    }
+    false
+}
+
+fn verify_bpf_objects(dir: &Path, fixed_120_mbps: bool, staged: Option<&Path>) -> Result<()> {
+    // The service starts in /. Check custom objects individually since only
+    // some of them may link back to the files installed by this upgrade.
+    let live = (staged.is_some() && fixed_120_mbps).then(|| Path::new("/").join(dir));
+    for name in ["skyline_cc", "skyline_policy", "skyline_tc"] {
+        let file = format!("{name}.bpf.o");
+        let custom = live.as_deref().filter(|d| !uses_staged_bpf(d, &file));
+        for root in std::iter::once(staged.unwrap_or(dir)).chain(custom) {
+            let path = root.join(&file);
+            if name == "skyline_cc" {
+                // Use the same struct_ops map as a real attach.
+                let (_object, map) = load_cc_object(&path, fixed_120_mbps)
+                    .with_context(|| format!("verify {name}"))?;
+                eprintln!("{name}: loaded with struct_ops map {map}");
+            } else {
+                load_object(&path).with_context(|| format!("verify {name}"))?;
+            }
+        }
     }
     Ok(())
 }
@@ -2254,7 +2331,10 @@ fn run(arguments: &Arguments) -> Result<()> {
         println!("{response}");
         validate_capabilities(&daemon.capabilities)?;
         if arguments.verify_bpf {
-            verify_bpf_objects(&daemon.config)?;
+            let dir = &daemon.config.runtime.bpf_dir;
+            let fixed = daemon.config.fixed_120_mbps;
+            let staged = arguments.staged_bpf_dir.as_deref();
+            verify_bpf_objects(dir, fixed, staged)?;
             eprintln!("all BPF objects passed the kernel verifier");
         }
         return Ok(());

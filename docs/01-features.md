@@ -158,7 +158,8 @@ Normal upgrades and tuning resets preserve this switch. Use `--no-fixed-120`
 to restore the adaptive algorithm. Manual file edits require a daemon restart.
 
 In fixed mode, `ssctl flows` shows the window minimum, initial value and cap
-alongside the pacing target. An initial value of zero leaves the kernel's
+alongside the pacing target. PRR and automatic pacing appear only in the
+configured values because both are bypassed. An initial value of zero leaves the kernel's
 initial window in place. *CONFIGURED MODULE TUNING* lists all 17 current
 `module_tuning` values, including adaptive settings that do not control the
 fixed sender. Use this list to preserve custom values with `set-module-config`.
@@ -314,7 +315,7 @@ From 0.5.0, a misspelt key or one in the wrong section fails `--validate-only`, 
 | skyline_cc struct_ops | attached, and how long ago |
 | host default cc | `net.ipv4.tcp_congestion_control`: what new connections get |
 | fallback on drain | `fallback_cc`: what new connections get after `ssctl drain`; the installer sets it to the one the host's sysctl files select at boot, when this kernel has it -- on a fresh install, and again on every upgrade or reinstall unless you set it yourself |
-| modules | M1-M4; a tick means acting on traffic now, so nothing is ticked while detached |
+| modules | A tick means the module acts on traffic now. In fixed mode M3 stays unticked even when configured, since the sender skips loss compensation. Nothing is ticked while detached. |
 | send mode | Adaptive or fixed 120 Mb/s. A fixed setting without both required modules is shown as inactive. |
 | live connections | connections on skyline_cc now |
 | DRIFT GUARD | see [Drift guard](#drift-guard); `tcp_wmem maximum`, see [Send buffer ceiling](#send-buffer-ceiling) |
@@ -336,11 +337,11 @@ From 0.5.0, a misspelt key or one in the wrong section fails `--validate-only`, 
 | window | the counters below run from the attach |
 | ack decisions | ACKs skyline_cc has acted on |
 | loss events | ACKs on which a loss was detected, as a share of ack decisions |
-| guardrail trips | share of rounds with excess queueing or ECN marking. In fixed mode this is observation only. |
+| guardrail trips | share of rounds with excess queueing or ECN marking since attach, including rounds before module changes. In fixed mode this is observation only. |
 | cwnd at the cap | ACKs after which the window sat at `max_cwnd_packets`: a limit, not congestion |
 | last 1m | the same three over the last minute: whether it is still going on |
 | mode switches | changes between STARTUP and CRUISE |
-| pacing updates | times the pacing rate was recomputed |
+| pacing updates | ACKs that applied M4 pacing or updated the rate on a configuration change, counted once per ACK |
 | delivery samples | a sum of overlapping rate samples, for comparing two runs; not a packet count |
 | PRR adjustments | appears only when it is not 0; with `adaptive-cwnd` on, that is a bug worth reporting |
 | TC EGRESS | since the daemon started, everything leaving `tc_interface` whatever its congestion control: `seen` counts packets, bytes and GSO packets; then [`retransmits marked`](#retransmit-dscp-marking) and [`first-flight copies`](#first-flight-redundancy) |

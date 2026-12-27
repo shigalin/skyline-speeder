@@ -14,7 +14,9 @@ At run time Skyline Speeder consists of a daemon, `skyline-speederd`, and a comm
   path `config/speeder.toml`; the service passes `/etc/skyline-speeder/speeder.toml`), `--validate-only` (read the
   configuration, probe capabilities, print the status JSON and exit; exits non-zero when a capability is missing),
   `--verify-bpf` (only together with `--validate-only`: additionally push the three objects through the kernel
-  verifier) and `--version`.
+  verifier), `--staged-bpf-dir <path>` (only with `--verify-bpf`: verify the installer's new objects and,
+  when fixed pacing is configured, each BPF object the service will keep from a custom directory.
+  The installer prepares the destination directories first) and `--version`.
 - `ssctl` is a one-shot command client for `skyline-speederd`: each invocation opens one connection, sends one JSON
   request, reads one line of JSON response, and exits. All state is kept in the `skyline-speederd` process; `ssctl`
   itself holds no state.
@@ -206,7 +208,7 @@ operations. The default readable report is one view of it, not all of it -- for 
 | `rack_rto` | M1 tier-2: `config` is the configuration `skyline_policy` is using right now, always off after the daemon starts until `set-rack-rto`/`reset-rack-rto`; `declared` is the `[rack_rto]` in the configuration file, i.e. the value `reset-rack-rto` would send; `stats` are the runtime counters (see the `rack_rto.stats` table below). 0.5.0 and earlier have no `declared` (it decodes as `null`), and `config` reports the file's value even when the BPF side is off |
 | `retransmit_dscp` | DSCP marking: `config` is the configuration the TC program is using right now, always off after the daemon starts until `set-retransmit-dscp`/`reset-retransmit-dscp`; `declared` is the `[retransmit_dscp]` in the configuration file, i.e. the value `reset-retransmit-dscp` would send; `stats` are the runtime counters (see the `retransmit_dscp.stats` table below). 0.5.0 and earlier: as for `rack_rto` |
 | `redundancy` | First-flight redundancy: `config` (the `[redundancy]` in the daemon's memory), `active` (whether the TC program is duplicating right now: skyline_cc is enabled, `enabled = true` and the TC program is loaded, all three at once), `stats` (see the table below; `null` when the TC program is not loaded) |
-| `module_tuning` | A complete echo of the M2/M3/M4 coefficients currently in effect |
+| `module_tuning` | All 17 tuning values currently configured in the daemon, including settings the active send mode does not use |
 | `capabilities` | Kernel capability probe results; see "Capability probes" below |
 | `guard` | State and counters of the cc/qdisc guard; see the `guard` table below. Decodes as all defaults (not armed, counts at 0) when it comes from an old daemon without this field |
 | `uptime_s` | Seconds since the current `skyline-speederd` process started; 0 when it comes from an old daemon without this field |
@@ -222,7 +224,7 @@ operations. The default readable report is one view of it, not all of it -- for 
 | `delivered_packets` | **Not a packet count**: it adds `rate_sample.delivered` once per ACK, and the sampling intervals of neighbouring ACKs overlap, so it is about two orders of magnitude higher than the number of packets actually delivered (measured on 6.12.63: over the same 20 seconds it rose by 16,703,016 while the kernel's own `tp->delivered` rose by only 164,416, about 101 times). **Only usable to compare two runs of the same shape** (that is how the experiment matrix uses it; it is deliberately kept out of `RUN_FIELDS` in `analyze_results.py`), not as a traffic volume, and not as the denominator of any ratio. For the real volume look at the CONNECTIONS section of `ssctl flows`, which shows the kernel's byte counters |
 | `loss_events` | Number of loss events detected. Several RACK marks within one round count once (de-duplicated by whether `tp->delivered` advanced), so each ACK adds at most 1 and it can be divided directly by `ack_events` |
 | `state_transitions` | Number of STARTUP→CRUISE state switches |
-| `pacing_updates` | Number of pacing updates on ACKs |
+| `pacing_updates` | ACKs that applied M4 pacing or updated the rate on a configuration change. An ACK that does both counts once. Excludes `init` and routine automatic pacing with M4 off. |
 | `guardrail_hits` | Number of **rounds** with a queue-delay/ECN indication (observation only in fixed-rate mode) (`flow->queue_clamped` set): at most once per flow per round, so divide it by `guardrail_rounds`, not by `ack_events`. Each firing also writes a type 9 event (section 8). In **0.4.x and earlier** this counter also included what is now `cwnd_cap_hits`: 0.4.x's `guardrail_hits` = 0.5.0's `guardrail_hits + cwnd_cap_hits`; a non-zero `guardrail_hits` with `guardrail_rounds` at 0 comes from such an old daemon |
 | `hypothetical_early_loss` | An observation counter that increments in step with every `loss_events` count while the `early-loss` module is on -- it only counts and drives no decision (see `docs/03-design.md` section 5) |
 | `prr_adjustments` | Number of times the framework-level PRR reimplementation intervened -- with M2 on this should always be 0 (M2 bypasses this path); non-zero means the bypass logic is not working |
@@ -356,6 +358,9 @@ The sections do not all behave the same way on a version check:
   rises while `metrics.ack_events` does not move). If the size of `struct skyline_config` changed, the daemon reports
   an error when it writes the configuration slot. `metrics` is read by layout; per-CPU values whose size does not
   match are skipped, and the counters are all 0.
+  The first 32-bit word of `.rodata.abi` is the version. When `fixed_120_mbps` is configured, the loader
+  also requires bit 6 in the second word, even if M2 or M4 is temporarily disabled. Older ABI 9 objects
+  with only the version word remain usable in adaptive mode.
 - DSCP marking (`SKYLINE_RETRANSMIT_DSCP_ABI_VERSION`): on a version mismatch the marking logic is skipped
   (equivalent to the feature being off), and the `abi_mismatch` counter in `retransmit_dscp.stats` is
   incremented.

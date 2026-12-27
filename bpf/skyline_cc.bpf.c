@@ -58,7 +58,11 @@ char LICENSE[] SEC("license") = "GPL";
  * (load_cc_object() in crates/skyline-speederd/src/main.rs). Without that a
  * mismatched pair loads, and skyline_adopt_config() takes no configuration.
  */
-const volatile __u32 skyline_abi_version SEC(".rodata.abi") = SKYLINE_ABI_VERSION;
+/* Keep the version first for older loaders. The optional second word
+ * advertises features that older objects with the same layout lack. */
+const volatile __u32 skyline_abi_version[] SEC(".rodata.abi") = {
+    SKYLINE_ABI_VERSION, SKYLINE_FEATURE_FIXED_120_MBPS,
+};
 
 extern __u32 tcp_slow_start(struct tcp_sock *tp, __u32 acked) __ksym;
 extern void tcp_cong_avoid_ai(struct tcp_sock *tp, __u32 w, __u32 acked) __ksym;
@@ -138,6 +142,43 @@ static __always_inline bool skyline_has_config(const struct skyline_flow_state *
     return flow->config.abi_version == SKYLINE_ABI_VERSION;
 }
 
+static __always_inline bool skyline_fixed_mode(const struct skyline_config *config)
+{
+    const __u32 required = SKYLINE_FEATURE_FIXED_120_MBPS |
+                           SKYLINE_FEATURE_ADAPTIVE_CWND | SKYLINE_FEATURE_PACING;
+
+    return (config->feature_mask & required) == required;
+}
+
+/* The handshake ACK and init can adopt different configurations. Release
+ * a fixed rate even if M4 never gets another sample. An unrelated change
+ * must leave a lower measured rate alone. */
+static __always_inline bool skyline_switch_pacing(struct sock *sk,
+                                                 const struct skyline_config *old,
+                                                 const struct skyline_config *next)
+{
+    if (!(old->feature_mask & SKYLINE_FEATURE_FIXED_120_MBPS))
+        return false;
+
+    bool was_fixed = skyline_fixed_mode(old);
+    bool was_pacing = old->feature_mask & SKYLINE_FEATURE_PACING;
+    bool pacing = next->feature_mask & SKYLINE_FEATURE_PACING;
+    bool cap_changed = pacing && (!was_pacing || next->max_pacing_bps != old->max_pacing_bps);
+    __u64 cap;
+
+    if ((!was_fixed && !cap_changed) || skyline_fixed_mode(next))
+        return false;
+    cap = sk->sk_max_pacing_rate;
+    if (pacing)
+        cap = min_t(__u64, cap, next->max_pacing_bps / 8);
+    if (was_fixed || sk->sk_pacing_rate > cap ||
+        (was_pacing && sk->sk_pacing_rate == old->max_pacing_bps / 8)) {
+        sk->sk_pacing_rate = cap;
+        return true;
+    }
+    return false;
+}
+
 /* Copies the configuration skyline-speederd published last into
  * flow->config, or leaves flow->config as it was and returns false.
  *
@@ -155,7 +196,8 @@ static __always_inline bool skyline_has_config(const struct skyline_flow_state *
  * the two reads of config_seq. A port to a weakly ordered architecture needs
  * acquire semantics on both reads.
  */
-static __always_inline bool skyline_adopt_config(struct skyline_flow_state *flow)
+static __always_inline bool skyline_adopt_config(struct sock *sk, struct skyline_flow_state *flow,
+                                                bool *paced)
 {
     __u32 *seq_ptr = skyline_config_seq_get();
     const struct skyline_config *published;
@@ -175,6 +217,8 @@ static __always_inline bool skyline_adopt_config(struct skyline_flow_state *flow
     skyline_barrier();
     if (*(volatile __u32 *)seq_ptr != seq || copy.abi_version != SKYLINE_ABI_VERSION)
         return false;
+
+    *paced = skyline_switch_pacing(sk, &flow->config, &copy);
     __builtin_memcpy(&flow->config, &copy, sizeof(copy));
     flow->config_seq = seq;
     return true;
@@ -788,14 +832,6 @@ static __always_inline void skyline_mark_app_limited(struct sock *sk, struct tcp
     tp->app_limited = (tp->delivered + in_flight) ?: 1U;
 }
 
-static __always_inline bool skyline_fixed_mode(const struct skyline_config *config)
-{
-    const __u32 required = SKYLINE_FEATURE_FIXED_120_MBPS |
-                           SKYLINE_FEATURE_ADAPTIVE_CWND | SKYLINE_FEATURE_PACING;
-
-    return (config->feature_mask & required) == required;
-}
-
 static __always_inline bool skyline_update_model(struct sock *sk,
                                              struct tcp_sock *tp,
                                              struct skyline_flow_state *flow,
@@ -1192,7 +1228,7 @@ static __always_inline void skyline_apply_pacing(struct sock *sk,
                                              struct tcp_sock *tp,
                                              struct skyline_flow_state *flow,
                                              const struct skyline_config *config,
-                                             struct skyline_metrics *metric, __u32 inflation)
+                                             bool *paced, __u32 inflation)
 {
     __u32 gain = config->cruise_pacing_permille;
     __u64 rate;
@@ -1247,8 +1283,7 @@ static __always_inline void skyline_apply_pacing(struct sock *sk,
     if (rate > sk->sk_max_pacing_rate)
         rate = sk->sk_max_pacing_rate;
     sk->sk_pacing_rate = rate;
-    if (metric)
-        metric->pacing_updates++;
+    *paced = true;
 }
 
 /* M2's cwnd owner in every CA state (see skyline_cong_control()) -- direct
@@ -1526,6 +1561,7 @@ void BPF_PROG(skyline_init, struct sock *sk)
     struct tcp_sock *tp = skyline_tcp_sk(sk);
     struct skyline_flow_state *flow = skyline_flow_get(sk);
     __u64 *count;
+    bool paced = false;
 
     if (!flow)
         return;
@@ -1544,7 +1580,7 @@ void BPF_PROG(skyline_init, struct sock *sk)
      * did (see skyline_cong_control()), or adopts one at its next ACK --
      * either way without the initial window below.
      */
-    if (!skyline_adopt_config(flow))
+    if (!skyline_adopt_config(sk, flow, &paced))
         return;
     /* Aggressive initial window, applied before skyline_reset_generation()
      * snapshots tp->snd_cwnd into prior_cwnd/w_max/tcp_cwnd below -- see
@@ -1557,6 +1593,11 @@ void BPF_PROG(skyline_init, struct sock *sk)
         skyline_fixed_send(sk, tp, &flow->config, true);
     skyline_reset_generation(flow, tp);
     tp->snd_ssthresh = 0x7fffffffU;
+    /* M4 turned off after the handshake ACK. Pace the first flight using
+     * the initial window above instead of waiting for another ACK. */
+    if (paced && !(flow->config.feature_mask & SKYLINE_FEATURE_PACING) &&
+        (flow->config.feature_mask & SKYLINE_FEATURE_AUTO_PACING))
+        skyline_apply_auto_pacing_rate(sk, tp);
 }
 
 SEC("struct_ops")
@@ -1568,7 +1609,7 @@ void BPF_PROG(skyline_cong_control, struct sock *sk, __u32 ack, int flag,
     struct skyline_flow_state *flow = skyline_flow_get(sk);
     const struct skyline_config *config;
     struct skyline_metrics *metric;
-    __u32 inflation = 1000U;
+    bool paced = false;
 
     if (!flow || !sample)
         return;
@@ -1594,7 +1635,7 @@ void BPF_PROG(skyline_cong_control, struct sock *sk, __u32 ack, int flag,
          * this such a flow kept its initial window for life. It gets no
          * pacing rate either way.
          */
-        if (!skyline_adopt_config(flow)) {
+        if (!skyline_adopt_config(sk, flow, &paced)) {
             tcp_reno_cong_avoid(sk, ack, sample->acked_sacked > 0 ? (__u32)sample->acked_sacked : 0U);
             return;
         }
@@ -1610,7 +1651,7 @@ void BPF_PROG(skyline_cong_control, struct sock *sk, __u32 ack, int flag,
             __u32 old_generation = flow->config.generation;
             __u32 prior_mode = flow->mode;
 
-            if (skyline_adopt_config(flow)) {
+            if (skyline_adopt_config(sk, flow, &paced)) {
                 skyline_reset_generation(flow, tp);
                 skyline_emit(sk, SKYLINE_EVENT_GENERATION_SWITCH, prior_mode,
                          old_generation, flow->config.generation);
@@ -1638,12 +1679,6 @@ void BPF_PROG(skyline_cong_control, struct sock *sk, __u32 ack, int flag,
         skyline_emit(sk, SKYLINE_EVENT_LOSS, flow->mode, sample->losses, 0);
     }
 
-    /* Share the updated loss estimate between pacing and cwnd on this ACK. */
-    if (flow->bw_bps && (config->feature_mask & (SKYLINE_FEATURE_ADAPTIVE_CWND | SKYLINE_FEATURE_PACING)))
-        inflation = skyline_loss_inflation_permille(flow, config);
-    if (!skyline_fixed_mode(config))
-        skyline_apply_pacing(sk, tp, flow, config, metric, inflation);
-
     /* M2 owns cwnd directly in every CA state, bypassing PRR entirely --
      * see this file's top-of-file comment for why an
      * `icsk_ca_state < TCP_CA_CWR` gate would make the entire M2 cwnd-target
@@ -1653,21 +1688,29 @@ void BPF_PROG(skyline_cong_control, struct sock *sk, __u32 ack, int flag,
      */
     if (skyline_fixed_mode(config)) {
         skyline_fixed_send(sk, tp, config, false);
-        if (metric)
-            metric->pacing_updates++;
-    } else if (config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) {
-        skyline_set_cwnd_target(tp, flow, config, sample->acked_sacked,
-                                icsk->icsk_ca_state == TCP_CA_Loss, inflation);
-    } else if (icsk->icsk_ca_state == TCP_CA_CWR || icsk->icsk_ca_state == TCP_CA_Recovery) {
-        /* The kernel's own split (tcp_cong_control()): PRR while a
-         * reduction is under way -- CWR and Recovery -- and growth
-         * otherwise, Loss included, where tcp_enter_loss() has set the
-         * window and the kernel slow-starts it back up to ssthresh.
-         */
-        if (config->feature_mask & SKYLINE_FEATURE_PRR)
-            skyline_apply_prr(tp, flow, sample, flag, metric);
+        paced = true;
     } else {
-        skyline_grow_cwnd(tp, flow, config, sample->acked_sacked);
+        __u32 inflation = 1000U;
+
+        /* Share the updated loss estimate between pacing and cwnd on this ACK. */
+        if (flow->bw_bps && (config->feature_mask & (SKYLINE_FEATURE_ADAPTIVE_CWND | SKYLINE_FEATURE_PACING)))
+            inflation = skyline_loss_inflation_permille(flow, config);
+        skyline_apply_pacing(sk, tp, flow, config, &paced, inflation);
+
+        if (config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) {
+            skyline_set_cwnd_target(tp, flow, config, sample->acked_sacked,
+                                    icsk->icsk_ca_state == TCP_CA_Loss, inflation);
+        } else if (icsk->icsk_ca_state == TCP_CA_CWR || icsk->icsk_ca_state == TCP_CA_Recovery) {
+            /* The kernel's own split (tcp_cong_control()): PRR while a
+             * reduction is under way -- CWR and Recovery -- and growth
+             * otherwise, Loss included, where tcp_enter_loss() has set the
+             * window and the kernel slow-starts it back up to ssthresh.
+             */
+            if (config->feature_mask & SKYLINE_FEATURE_PRR)
+                skyline_apply_prr(tp, flow, sample, flag, metric);
+        } else {
+            skyline_grow_cwnd(tp, flow, config, sample->acked_sacked);
+        }
     }
 
     /* Only M2 and M4 read the bandwidth filter; with both off the flow is
@@ -1677,6 +1720,9 @@ void BPF_PROG(skyline_cong_control, struct sock *sk, __u32 ack, int flag,
 
     if (metric) {
         metric->ack_events++;
+        /* A configuration handoff and a new sample can both pace this ACK. */
+        if (paced)
+            metric->pacing_updates++;
         metric->delivered_packets += max_t(int, sample->delivered, 0);
         if (config->max_cwnd_packets && tp->snd_cwnd >= config->max_cwnd_packets)
             metric->cwnd_cap_hits++;

@@ -255,9 +255,22 @@ mode change backs up the existing configuration before replacing it.
 The bootstrap script forwards both flags. Use `--source` from a supporting
 checkout if the published artifact predates them. Verify the mode with
 `ssctl status` and check the pacing target and caps with `ssctl flows`.
+With fixed mode configured, the installer checks each object in a custom
+`runtime.bpf_dir`. Directory bind mounts and symlinks to the corresponding
+installed files use the staged objects. Independent copies, hard links and
+individually mounted files need separate updates, since an older ABI 9 object
+can lack fixed pacing support. Relative paths resolve from the service's working directory (`/`).
+
+Before verification, an install creates missing `bpf` and `infra` directories
+under `/opt/skyline-speeder` so the kernel can resolve aliases on reinstall.
+On failure it removes only empty directories it created. Before replacing
+configuration or programs, both modes require a writable destination BPF
+directory and reject individual mounts on the three destination files.
+`--check` creates no directories. If the destination is missing, it checks
+the nearest existing parent for write access.
 
 Exit code of `--check`: non-zero when the distribution, service manager, kernel, BTF or cgroup requirement is
-not met, or when `--prebuilt`/`--release` cannot install on this host; problems such as packages or the
+not met, the BPF destination checks fail, or `--prebuilt`/`--release` cannot install on this host. Problems such as packages or the
 toolchain failing to install only print a `warn` on stderr, and the exit code is still 0. Agents must read
 stderr as well.
 
@@ -326,7 +339,7 @@ reach the default install only with the next release.
 | Installing packages | See the package lists and planning rules below |
 | Downloading the release artifact | Prebuilt path: fetches the artifact, checks the sha256 and the `MANIFEST` |
 | Preparing the Rust toolchain / Building the BPF objects / Building the Rust control plane | Source-build path: rustup (version pinned by `rust-toolchain.toml`: 1.82 from 0.6.0 on, 1.75 before; a distribution's `cargo` first on `PATH` ignores that file, so one older than `rust-version` in `Cargo.toml` is refused here with what to do), `make bpf`, `cargo build --release` |
-| Running the kernel verifier | Before any file is replaced, runs `--validate-only --verify-bpf` (section 4) with the **new** daemon and the new objects: with the proposed configuration, including any tuning reset or round-count conversion (section 10), and `bpf_dir` pointing at the new objects; the daemon is first placed at `/usr/local/sbin/.skyline-speederd.new` (`/tmp` may be noexec). A failure aborts the install, leaving the installed files and the running daemon untouched |
+| Running the kernel verifier | Runs `--validate-only --verify-bpf` (section 4) with the **new** daemon, staged objects and proposed configuration, including any tuning reset or round-count conversion (section 10). The daemon is first placed at `/usr/local/sbin/.skyline-speederd.new` (`/tmp` may be noexec). A failure aborts the install, leaving the installed files and the running daemon untouched |
 | Installing files | Creates a missing configuration from the verified template, with `[guard] tcp_wmem_max = 67108864` (64 MiB) in place of the test bed's `0`. A verified tuning reset or round-count conversion replaces the existing file by rename in the same directory, preserving owner and mode. The prebuilt path copies the files from the artifact directly (the daemon is the very file the verifier ran, renamed into place). The source-build path runs `infra/install-guest.sh`. The file list is in section 2.5 |
 | Configuring speeder.toml | Rewrites the egress NIC and `fallback_cc` while they still hold what the installer put there (see below). Only the form of the `tc_interface` name is validated, and the installer chooses an existing interface and an algorithm this kernel has |
 | Starting skyline-speederd | On an upgrade it is `Draining live flows (up to 60 s), restarting skyline-speederd` (section 10) |
@@ -424,8 +437,8 @@ values of a few common parameters and where to tune them, and how many packages 
 | `/opt/skyline-speeder/bpf/*.bpf.o` | The three BPF objects |
 | `/opt/skyline-speeder/infra/*.sh` | `boot-enable.sh`/`boot-disable.sh`, which the enable unit calls, `run-in-skyline-cgroup.sh` from section 7, and `apply-guest-profile.sh`, `collect-guest-metrics.sh`, `snapshot-skyline-events.sh` |
 | `/etc/systemd/system/skyline-speederd.service`, `skyline-speeder-enable.service` | The two systemd units; on OpenRC hosts, `/etc/init.d/skyline-speederd` and `/etc/init.d/skyline-speeder-enable` (section 12) |
-| `/etc/skyline-speeder/speeder.toml` | Created from the template on a fresh install. Later runs keep the file except for the placeholder `tc_interface`, the installer’s own `fallback_cc` (section 2.4), template round counts across ABI 9 and an explicit `--reset-tuning` (section 10.1) |
-| `speeder.toml.bak.XXXXXX` | Private backup next to the actual configuration file when `--reset-tuning` changes it. The suffix is unique per backup |
+| `/etc/skyline-speeder/speeder.toml` | Created from the template on a fresh install. Later runs keep the file except for the placeholder `tc_interface`, the installer’s own `fallback_cc` (section 2.4), explicit mode flags (section 2.2), template round counts across ABI 9 and an explicit `--reset-tuning` (section 10.1) |
+| `speeder.toml.bak.XXXXXX` | Private backup next to the actual configuration file when a mode flag or `--reset-tuning` changes it. The suffix is unique per backup |
 | `/etc/skyline-speeder/installer-fallback-cc` | The `fallback_cc` the installer last chose for `speeder.toml`, one name: while the configuration still holds it, every run chooses again from the boot configuration (section 2.4) |
 | `/etc/skyline-speeder/installer-rounds` | Records the round duration and the pair managed by the installer, or `custom` for operator settings. Used in both directions across ABI 9 (section 10) |
 | `/etc/skyline-speeder/pre-install-state` | The pre-install snapshot: `PRE_INSTALL_CC`, `PRE_INSTALL_QDISC`, and `PRE_INSTALL_QDISC_DEV`/`PRE_INSTALL_ROOT_QDISC` (two space-separated lists, of NICs and of root-qdisc summaries, matching one to one; empty when the NIC is not known). Written once per installation: an upgrade keeps it, a reinstall after `--uninstall` replaces it (section 2.4); a snapshot written by 0.2.0 lacks the last two keys, which an upgrade adds |
@@ -950,7 +963,8 @@ without `--source` on a host built from source switches it to the published arti
 through the bootstrap script, rerun the same one-line command. What the installer does:
 
 1. The new daemon validates the proposed configuration, including any tuning reset or round-count conversion,
-   with `bpf_dir` pointing at the new objects. All three objects must pass the kernel verifier before the
+   with `--staged-bpf-dir` pointing at the new objects (older releases use a temporary configuration).
+   All three objects must pass the kernel verifier before the
    installer replaces files or restarts the running daemon. If verification fails, nothing is replaced
    (section 10.3).
 2. When `skyline-speederd.service` is active, it runs `systemctl restart skyline-speederd.service`. When the

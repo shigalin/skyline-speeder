@@ -253,6 +253,7 @@ SPIN_I=0 COLS=80 BG_PID= WORK= FAILED=0 FAIL_MESSAGE= INTERRUPTED=0 APT_SIM=
 # The new daemon, put beside the installed one to be verified before it
 # replaces it; see "Running the kernel verifier". on_exit removes what is left.
 STAGED_DAEMON= STAGED_CFG= STAGED_BACKUP=
+CREATED_DIRS=()
 
 # Skyline Speeder has no revenue of its own. Every run of this script, and
 # every ssctl command, names who funds it -- once on the way in and once on
@@ -768,6 +769,10 @@ on_exit() {
     [ -z "$STAGED_DAEMON" ] || rm -f "$STAGED_DAEMON"
     [ -z "$STAGED_CFG" ] || rm -f "$STAGED_CFG"
     [ -z "$STAGED_BACKUP" ] || rm -f "$STAGED_BACKUP"
+    if [ "$rc" -ne 0 ]; then
+        # Children first. Never remove existing or populated directories.
+        for dir in "${CREATED_DIRS[@]}"; do rmdir "$dir" 2>/dev/null || :; done
+    fi
     # Last: the cleanup above is done whatever the answer, and a Ctrl-C at the
     # question (on_interrupt) skips nothing.
     [ "$FAILED" -eq 0 ] || feedback_offer
@@ -1520,13 +1525,16 @@ round_plan() {
 # Keep the rest of the file, including comments and optional host settings.
 # A prebuilt install cannot assume Python or a TOML editor is present.
 reset_tuning() {
-    awk '
+    LC_ALL=C awk '
         function tunable(key) {
             return key ~ /^(prr_pacing_enabled|auto_pacing_enabled|max_pacing_mbps|max_cwnd_packets|max_queue_delay_ms|max_queue_delay_ratio|initial_cwnd_packets|min_cwnd_packets)$/ ||
                    key ~ /^adaptive_cwnd\.(min_rtt_window_s|bw_window_rtts|startup_plateau_rtts|startup_growth_ratio|startup_gain|cruise_inflight_gain|cruise_pacing_gain|guardrail_gain)$/ ||
                    key == "loss_classifier.loss_inflation_max_ratio"
         }
-        FNR == 1 { section = "" }
+        FNR == 1 {
+            section = ""
+            if (sub(/^\357\273\277/, "") && installed) bom = "\357\273\277"
+        }
         installed { lines[++n] = $0 }
         /^[[:space:]]*#/ { next }
         /"""|\047\047\047/ { bad = 1; exit }
@@ -1574,7 +1582,7 @@ reset_tuning() {
                 }
                 extra[pos] = extra[pos] name " = " defaults[key] "\n"
             }
-            printf "%s", extra[0]
+            printf "%s%s", bom, extra[0]
             for (i = 1; i <= n; i++) printf "%s\n%s", lines[i], extra[i]
         }' "$1" installed=1 "$2"
 }
@@ -1582,11 +1590,23 @@ reset_tuning() {
 # This top-level switch is independent of the 17 tuning fields. Older
 # installations have no key. Preserve other settings and inline comments.
 set_fixed_120() {
-    awk -v value="$1" '
+    LC_ALL=C awk -v value="$1" '
+        # Keep a UTF-8 BOM ahead of any inserted key.
+        NR == 1 && sub(/^\357\273\277/, "") { bom = "\357\273\277" }
         { lines[NR] = $0 }
         /^[[:space:]]*#/ { next }
         /"""|\047\047\047/ { bad = 1; exit }
         /^[[:space:]]*\[/ { table = 1 }
+        # A double-quoted key may spell ASCII characters as Unicode escapes.
+        # Normalize only for matching. lines[NR] retains the original spelling.
+        !table && /^[[:space:]]*"[^"]*\\[uU]/ {
+            for (i = 1; i < 128; i++) {
+                c = sprintf("%c", i)
+                if (!index("fixed_120_mbps", c)) continue
+                gsub(sprintf("\\\\(u00|U000000)%02x", i), c)
+                gsub(sprintf("\\\\(u00|U000000)%02X", i), c)
+            }
+        }
         !table && /^[[:space:]]*(fixed_120_mbps|"fixed_120_mbps"|\047fixed_120_mbps\047)[[:space:]]*=/ {
             if (seen++ || !match($0, /=[[:space:]]*(true|false)[[:space:]]*(#.*)?$/)) {
                 bad = 1; exit
@@ -1595,9 +1615,31 @@ set_fixed_120() {
         }
         END {
             if (bad || !NR) exit 1
+            printf "%s", bom
             if (!seen) print "fixed_120_mbps = " value
             for (i = 1; i <= NR; i++) print lines[i]
         }' "$2"
+}
+
+# A bind mount on a file blocks install's unlink, even on the same device.
+# Compare mount IDs of the actual destinations, independent of runtime.bpf_dir.
+check_bpf_targets() {
+    local dir=/opt/skyline-speeder/bpf path file
+    # --check creates nothing. Test the nearest existing directory on a fresh install.
+    for path in "$dir" /opt/skyline-speeder /opt /; do
+        [ -d "$path" ] || continue
+        [ -w "$path" ] || die "$path is not writable. Check for a read-only mount."
+        break
+    done
+    for file in "$dir"/skyline_{cc,policy,tc}.bpf.o; do
+        # install replaces a symlink itself, not its target.
+        if [ -L "$file" ] || [ ! -e "$file" ]; then continue; fi
+        [ -f "$file" ] && awk '
+            $1 == "mnt_id:" { id[++n] = $2 }
+            END { exit !(n == 2 && id[1] == id[2]) }
+        ' /proc/self/fdinfo/7 /proc/self/fdinfo/8 7<"$dir" 8<"$file" \
+            || die "cannot replace $file safely; check for a file mount at that path"
+    done
 }
 
 # Stage on the destination filesystem. A failed write must leave the active
@@ -3600,6 +3642,7 @@ if [ "$MODE" = check ]; then
         fi
         info "would set fixed_120_mbps = $FIXED_120 with a supporting build and back up $CFG if changed"
     fi
+    check_bpf_targets
     info "preflight complete"
     printf '\n' >&3
     sponsor '--'
@@ -4122,30 +4165,42 @@ elif [ "$CFG_FRESH" -eq 1 ]; then
 else
     die "$CFG disappeared during installation; retry the install"
 fi
-if [ -n "$FIXED_120" ]; then
-    grep -Eq '^[[:space:]]*fixed_120_mbps[[:space:]]*=' "$TEMPLATE" \
-        || die "the selected build does not support --fixed-120. Use --source with a supporting tree."
-    # Use the snapshot for both the edit and the concurrent-change check.
-    if [ "$VERIFY_FROM" = "$CFG" ]; then VERIFY_FROM=$WORK/original.toml; fi
-    set_fixed_120 "$FIXED_120" "$VERIFY_FROM" >"$WORK/mode.toml" \
-        || die "cannot safely change fixed_120_mbps in $VERIFY_FROM"
-    VERIFY_FROM=$WORK/mode.toml
+# Resolve aliases against real directories, including through bind mounts.
+# Use install's usual parent permissions, leaving existing directories alone.
+for dir in /opt /opt/skyline-speeder{,/bpf,/infra}; do
+    [ -d "$dir" ] || CREATED_DIRS=("$dir" "${CREATED_DIRS[@]}")
+done
+for dir in /opt/skyline-speeder/{bpf,infra}; do
+    [ -d "$dir" ] || install -d "$dir" || die "cannot prepare $dir"
+done
+# Let the daemon read the actual TOML and check any custom directory that
+# will survive the install. Older releases only understand a single path.
+if "$STAGED_DAEMON" --help 2>/dev/null | grep -F -- '--staged-bpf-dir' >/dev/null; then
+    if [ -n "$FIXED_120" ]; then
+        if [ "$VERIFY_FROM" = "$CFG" ]; then VERIFY_FROM=$WORK/original.toml; fi
+        set_fixed_120 "$FIXED_120" "$VERIFY_FROM" >"$WORK/mode.toml" \
+            || die "cannot safely change fixed_120_mbps in $VERIFY_FROM"
+        VERIFY_FROM=$WORK/mode.toml
+    fi
+    VERIFY_ARGS=(--config "$VERIFY_FROM" --staged-bpf-dir "$NEW_BPF")
+else
+    [ -z "$FIXED_120" ] || die "the selected build does not support --fixed-120. Use --source with a supporting tree."
+    awk -v dir="$NEW_BPF" '
+        /^[[:space:]]*bpf_dir[[:space:]]*=/ { print "bpf_dir = \"" dir "\""; n++; next }
+        { print }
+        END { exit (n == 1 ? 0 : 1) }' "$VERIFY_FROM" >"$WORK/verify.toml" \
+        || die "cannot point bpf_dir in $VERIFY_FROM at the new objects: it needs exactly one line bpf_dir = \"...\""
+    VERIFY_ARGS=(--config "$WORK/verify.toml")
 fi
-# bpf_dir is a required key, one `bpf_dir = "..."` line in every shipped
-# configuration; anything else is refused rather than guessed at.
-awk -v dir="$NEW_BPF" '
-    /^[[:space:]]*bpf_dir[[:space:]]*=/ { print "bpf_dir = \"" dir "\""; n++; next }
-    { print }
-    END { exit (n == 1 ? 0 : 1) }' "$VERIFY_FROM" >"$WORK/verify.toml" \
-    || die "cannot point bpf_dir in $VERIFY_FROM at the new objects: it needs exactly one line bpf_dir = \"...\""
 # The failure is not necessarily the verifier's: a missing kernel capability
 # stops the run before any object is loaded, and a key the new daemon does not
 # know stops it before that.
-run "$STAGED_DAEMON" --config "$WORK/verify.toml" --validate-only --verify-bpf \
+run "$STAGED_DAEMON" "${VERIFY_ARGS[@]}" --validate-only --verify-bpf \
     || die "validation failed (the reason is on the 'Error:' line in the log below).
    Nothing was installed or replaced: what was installed before, and a running
    skyline-speederd, are as they were."
 ok "all BPF objects passed the kernel verifier"
+check_bpf_targets
 
 step "Installing files"
 # Create the verified configuration before either path installs services.
@@ -4806,7 +4861,7 @@ cat >&3 <<EOF
    has four ready-made presets. The knobs worth knowing, with current values:
 EOF
 if [ "$(status_value fixed_120_mbps)" = true ]; then
-    printf '   Fixed 120 Mb/s per connection with M2 and M4. No automatic backoff.\n' >&3
+    printf '   Fixed 120 Mb/s configured. Requires adaptive-cwnd and pacing. Check with %sssctl status.\n' "$SUDO" >&3
     printf '   Use --no-fixed-120 on install or upgrade to restore adaptive mode.\n' >&3
 else
     knob --cruise-pacing-gain cruise_pacing_gain "steady rate = this x estimated bandwidth"
