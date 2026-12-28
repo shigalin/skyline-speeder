@@ -255,6 +255,11 @@ mode change backs up the existing configuration before replacing it.
 The bootstrap script forwards both flags. Use `--source` from a supporting
 checkout if the published artifact predates them. Verify the mode with
 `ssctl status` and check the pacing target and caps with `ssctl flows`.
+From v0.6.4, run `sudo ssctl mode fixed-120` or
+`sudo ssctl mode adaptive` to switch and persist the mode without an
+installer or restart. Existing connections adopt the change at the next
+round. The command leaves the module selection and tuning alone.
+
 With a target daemon that supports these checks, in both modes the installer
 verifies the new objects and each object the
 service will retain in a custom `runtime.bpf_dir` before replacing files.
@@ -459,6 +464,13 @@ values of a few common parameters and where to tune them, and how many packages 
 | `/run/skyline-speeder/` | Runtime: the control socket `speeder.sock`, the event log `events.jsonl`, `state.json` (section 13) |
 | `/var/lib/skyline-speeder/reports/` | The errors skyline-speederd stopped on, waiting for the next `ssctl` on a terminal to offer them as an error report (section 13.6); `StateDirectory=` in the unit (`checkpath` under OpenRC), mode 0700 |
 | `/sys/fs/cgroup/skyline-speeder`, `/sys/fs/bpf/skyline-speeder` | The cgroup of section 7; the directory under bpffs |
+
+**Saving the send mode.** The systemd unit allows writes to `/etc/skyline-speeder`
+so the daemon can stage and atomically replace its TOML file. For a custom
+configuration or a symlink, the resolved parent directory must allow writes
+and atomic file exchange. If that directory is outside the writable locations, add a
+systemd drop-in granting `ReadWritePaths=` for that directory. A read-only
+file system or a bind mount over the individual file prevents replacement.
 
 **The daemon's sandbox.** skyline-speederd runs as root with the capabilities it needs to load BPF, attach to a
 cgroup and a NIC, and write `net.*` sysctls. From 0.6.0 on its systemd unit also takes away what it never needs:
@@ -859,7 +871,8 @@ ssctl reset-module-config                            # back to the values in the
 
 ### 8.3 Persistent changes
 
-Live changes live only in the daemon's memory and are lost on restart. To make them last:
+`ssctl mode` saves the selected send mode automatically. To keep other live
+settings across a restart, edit the configuration file:
 
 ```bash
 cp /etc/skyline-speeder/speeder.toml /etc/skyline-speeder/speeder.toml.bak
@@ -1012,7 +1025,7 @@ After the upgrade:
   The installer recognizes decimal assignments in a separate table, including quoted names and spaces
   inside the table header. If it cannot identify both values safely, it warns and leaves the migration
   unrecorded. Check the values manually or use the template syntax and rerun the installer.
-- Live changes made with `ssctl` exist only in the old daemon's memory and do not survive the restart; the
+- Changes made with `ssctl mode` survive restarts. Other live changes exist only in the old daemon's memory. The
   installer has written the old `ssctl status --json` into the install log, so push them again from it if
   needed;
 - The summary shows `upgraded <old> -> <new>`, or `downgraded <old> -> <new>` when going back to an older

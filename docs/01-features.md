@@ -26,7 +26,7 @@ and runs its `install.sh`.
 >
 > ```bash
 > curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --source           # build from source on this host
-> curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --ref v0.6.3 --release v0.6.3   # pin both the installer and the prebuilt package
+> curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --ref v0.6.4 --release v0.6.4   # pin both the installer and the prebuilt package
 > ```
 >
 > Installers up to and including v0.4.0 built from source by default and needed `--prebuilt` for the release; the one-line install runs the installer of the latest release, so it has the new default already (`--ref main` takes the one on `main`). `--prebuilt` still works and now means "the release or nothing": on a host that cannot run it, it stops instead of building.
@@ -58,7 +58,7 @@ The installer uses the distribution's own package manager and service manager �
 The published release needs no toolchain, only `curl`, `tar` and `iproute2` (the installer installs them): the objects are CO-RE, compiled against a pinned 6.12 header and relocated against this kernel when they load. The prebuilt daemon comes in two builds: one built in AlmaLinux 9, which needs glibc 2.34 or newer with `libelf.so.1` and `libz.so.1` (Debian 12, Ubuntu 22.04, the RHEL 9 family and later; releases up to v0.5.4 were built on Ubuntu 24.04 and need glibc 2.38), and, from v0.4.1, one built in Alpine 3.21 against musl, which Alpine 3.21 and later install together with `libelf`, `zlib`, `zstd-libs` and `libgcc`. On older userspace the default install builds from source by itself, and `--source` does so anywhere. `--release <tag>` pins a version, and `sudo SKYLINE_ARTIFACT_URL=/path/to/tarball ./install.sh --prebuilt` installs a copied artifact on a host with no route to GitHub. From v0.6.0 every release is signed, and the installer checks the signature against the release key in `install.sh` before it unpacks anything. What gets installed is a published release, which can be older than this document and than `main`: a change merged after the latest release reaches the one-line install only with the next one. That holds for the installer too: the bootstrap fetches the latest release's source tree, signed, and checks it against the release key before running anything in it; `bash -s -- --ref main` takes the development tree instead. A release that predates a feature described here (the v0.2.0 release has no qdisc guard, for one) is named as such by the installer.
 
 > [!IMPORTANT]
-> **Upgrading:** run the installer again. By default it keeps saved tuning. Pass `--reset-tuning` to persist the selected version’s 17 module defaults. The installer backs up the old file before changing the tuning. Once the new objects pass the kernel verifier it restarts `skyline-speederd` itself, draining live flows for up to 60 seconds, and attaches `skyline_cc` again, also on a host where it was attached by hand with `ssctl enable`. Settings changed with `ssctl` do not survive the restart. A host that was built from source moves to the published release unless you pass `--source` again — on Alpine too, from v0.4.1. Details: [DEPLOY.md](../DEPLOY.md) §10.
+> **Upgrading:** run the installer again. By default it keeps saved tuning. Pass `--reset-tuning` to persist the selected version’s 17 module defaults. The installer backs up the old file before changing the tuning. Once the new objects pass the kernel verifier it restarts `skyline-speederd` itself, draining live flows for up to 60 seconds, and attaches `skyline_cc` again, also on a host where it was attached by hand with `ssctl enable`. The mode saved by `ssctl mode` survives the restart. Other live settings changed with `ssctl` do not. A host that was built from source moves to the published release unless you pass `--source` again — on Alpine too, from v0.4.1. Details: [DEPLOY.md](../DEPLOY.md) §10.
 
 Day-to-day:
 
@@ -110,7 +110,7 @@ The shipped defaults are tuned values; **most deployments should change nothing.
 |---|---|---|---|
 | [skyline_cc and its modules](#modules) | on, for every new TCP connection | sets window and pacing from measured bandwidth | `ssctl enable`, `ssctl drain` |
 | [Coefficients](#coefficients) | tuned values | baseline gains, adaptive CRUISE allowance, guardrail, caps and startup behaviour. The kernel can impose a lower window cap. | `ssctl set-module-config` |
-| [Fixed rate](#fixed-rate) | off | targets 120 Mbps per TCP connection with M2 and M4 enabled. `ssctl flows` lists all 17 configured tuning values separately. | `--fixed-120` or `--no-fixed-120` at install or upgrade |
+| [Fixed rate](#fixed-rate) | off | targets 120 Mbps per TCP connection with M2 and M4 enabled. `ssctl flows` lists all 17 configured tuning values separately. | `ssctl mode fixed-120` or `ssctl mode adaptive`. At install time use `--fixed-120` or `--no-fixed-120`. |
 | [First-flight redundancy](#first-flight-redundancy) | on | sends each connection's handshake and first 64 KiB twice | `ssctl set-redundancy` |
 | [Drift guard](#drift-guard) | on, every 5 s | keeps skyline_cc and `fq` in place | `[guard]` |
 | [Send buffer ceiling](#send-buffer-ceiling) | at least 64 MiB while attached | raises the most a TCP socket may buffer for sending | `[guard] tcp_wmem_max` |
@@ -120,7 +120,7 @@ The shipped defaults are tuned values; **most deployments should change nothing.
 | [Event log](#event-log) | on, rotated at 8 MiB | one line per mode switch, loss event and guardrail trip | `[runtime] events_max_mib` |
 | [Error reports](#error-reports) | asked after an error; sent only on `y` | an error report to the developers when an install, upgrade or the daemon fails | the question; `SKYLINE_FEEDBACK` |
 
-An `ssctl set-*` command takes effect at once and lasts until the daemon restarts; [Keeping a change](#keeping-a-change-across-restarts) makes it permanent. Every line of `ssctl status` and `ssctl flows` is explained [at the end of this section](#reading-ssctl-status-and-ssctl-flows).
+Live tuning lasts until the daemon restarts. [Keeping a change](#keeping-a-change-across-restarts) makes it permanent. Every line of `ssctl status` and `ssctl flows` is explained [at the end of this section](#reading-ssctl-status-and-ssctl-flows).
 
 ### Modules
 
@@ -154,8 +154,12 @@ The sender skips bandwidth estimation, loss compensation and automatic backoff,
 including on severe queueing or CE. Slower links can see substantial queueing,
 retransmissions and stalls. The target remains subject to hard caps.
 
-Normal upgrades and tuning resets preserve this switch. Use `--no-fixed-120`
-to restore the adaptive algorithm. Manual file edits require a daemon restart.
+From v0.6.4, `sudo ssctl mode fixed-120` or `sudo ssctl mode adaptive`
+saves only this switch and applies it without reinstalling or restarting. Existing connections
+switch at their next round boundary. The command leaves the current attachment, modules and
+all tuning values alone. Normal upgrades and tuning resets preserve this choice.
+Use `--no-fixed-120` at install time to restore the adaptive algorithm. Manual file edits
+require a daemon restart.
 
 In fixed mode, `ssctl flows` shows the window minimum, initial value and cap
 alongside the pacing target. PRR and automatic pacing appear only in the
@@ -309,7 +313,7 @@ A report you decline is discarded, and `--uninstall` removes `/var/lib/skyline-s
 
 ### Keeping a change across restarts
 
-`ssctl` changes live in the daemon's memory and are gone after a restart or an upgrade. To keep one, put it in `/etc/skyline-speeder/speeder.toml` under the flag's name with `_` for `-`: `max_*`, `initial_cwnd_packets`, `min_cwnd_packets`, `prr_pacing_enabled` and `auto_pacing_enabled` at the top level, `loss_inflation_max_ratio` under `[loss_classifier]`, the gains and the bandwidth-estimate settings under `[adaptive_cwnd]`. Then check the file and restart:
+Only `ssctl mode` saves its selection. Other online changes last until a restart or upgrade. To keep one, put it in `/etc/skyline-speeder/speeder.toml` under the flag's name with `_` for `-`: `max_*`, `initial_cwnd_packets`, `min_cwnd_packets`, `prr_pacing_enabled` and `auto_pacing_enabled` at the top level, `loss_inflation_max_ratio` under `[loss_classifier]`, the gains and the bandwidth-estimate settings under `[adaptive_cwnd]`. Then check the file and restart:
 
 ```bash
 sudo skyline-speederd --config /etc/skyline-speeder/speeder.toml --validate-only
@@ -334,7 +338,7 @@ From 0.5.0, a misspelt key or one in the wrong section fails `--validate-only`, 
 | DRIFT GUARD | see [Drift guard](#drift-guard); `tcp_wmem maximum`, see [Send buffer ceiling](#send-buffer-ceiling) |
 | KERNEL | the kernel release; every item on `required` must be ticked. `RACK reorder hook` under `optional` needs a patched kernel, and grey is normal |
 | GLOBAL SYSCTLS | see [Global loss-detection sysctls](#global-loss-detection-sysctls) |
-| DAEMON | uptime, and the configuration generation, which goes up whenever the modules, the coefficients or the RTO bounds change |
+| DAEMON | uptime and configuration generation, raised by send mode, module, coefficient and RTO changes |
 | ATTENTION | what needs a look, with the command to run where there is one. On a stock kernel with `early-loss` on, it always says that early-loss remains observation-only: expected, nothing to do |
 
 `ssctl flows` answers *what is being accelerated?*

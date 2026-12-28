@@ -463,7 +463,7 @@ pub fn status(theme: &Theme, response: &Response) -> String {
         &format!(
             "{}  {}",
             status.generation,
-            theme.dim("raised by module, coefficient and RTO changes")
+            theme.dim("raised by mode, module, coefficient and RTO changes")
         ),
     );
 

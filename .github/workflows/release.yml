@@ -302,8 +302,14 @@ jobs:
             sudo ./install.sh --prebuilt   # add --no-enable if the host was installed with it
             ```
 
-            Settings made with `ssctl` live only in the daemon's memory and do not carry
-            over the restart; the installer writes the old `ssctl status` into
+            Starting with v0.6.4, use `sudo ssctl mode fixed-120` or
+            `sudo ssctl mode adaptive` to switch and save the send mode without
+            reinstalling or restarting the service. Existing connections switch
+            at their next round boundary. Fixed mode requires `adaptive-cwnd`
+            and `pacing` and does not back off on congestion.
+
+            The saved mode survives a restart. Other live overrides do not.
+            The installer records the previous `ssctl status` in
             `/var/log/skyline-speeder-install.log`.
 
       # make_latest=legacy: "latest" goes by date and version, as it did when

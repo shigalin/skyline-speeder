@@ -2,6 +2,7 @@
 // Copyright (c) 2026 CYBERVERSE LLC
 mod flows;
 mod guard;
+mod mode;
 mod reports;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -65,7 +66,7 @@ struct BpfRuntime {
     /// other one is not created, and `Object::maps()` does not list it.
     struct_ops_map: &'static str,
     /// Read from the loaded file, which may be a retained ABI 9 object.
-    cc_cruise_guards: bool,
+    cc_features: u32,
 }
 
 impl BpfRuntime {
@@ -88,7 +89,7 @@ impl BpfRuntime {
         // happened to be. `Request::Enable` raises it to skyline_cc only after
         // the attach succeeds.
         set_default_congestion_control(&config.fallback_cc)?;
-        let (mut cc_object, struct_ops_map, cc_cruise_guards) =
+        let (mut cc_object, struct_ops_map, cc_features) =
             load_cc_object(&cc_path, config.fixed_120_mbps)?;
         let mut runtime = Self {
             objects: Vec::new(),
@@ -98,7 +99,7 @@ impl BpfRuntime {
             threads: Vec::new(),
             samples: Arc::new(Mutex::new(MetricsSamples::default())),
             struct_ops_map,
-            cc_cruise_guards,
+            cc_features,
         };
         update_config_maps(&mut cc_object, config, runtime.config_seq)?;
         let struct_ops_link = {
@@ -990,16 +991,9 @@ fn check_object_abi(path: &Path, version: Option<u32>) -> Result<()> {
     }
 }
 
-/// Loads skyline_cc.bpf.o with only the struct_ops map this kernel takes, and
-/// returns that map's name. libbpf then loads only the programs that map uses
-/// (bpf_object_adjust_struct_ops_autoload), so the op the other layout lacks
-/// never reaches a kernel that would reject it. An object from before
-/// `skyline_cc_txs` existed has `skyline_cc` alone, which is then the one on
-/// any kernel.
-fn load_cc_object(path: &Path, fixed_120_mbps: bool) -> Result<(Object, &'static str, bool)> {
-    let mut object = open_object(path)?;
-    check_object_abi(path, object_abi_word(&object, 0))?;
-    let features = object_abi_word(&object, 1).unwrap_or(0);
+fn check_cc_features(path: &Path, object: &OpenObject, fixed_120_mbps: bool) -> Result<u32> {
+    check_object_abi(path, object_abi_word(object, 0))?;
+    let features = object_abi_word(object, 1).unwrap_or(0);
     // M2 and M4 can be enabled later without reloading the object.
     if fixed_120_mbps && features & FeatureMask::FIXED_120_MBPS.bits() == 0 {
         bail!(
@@ -1007,6 +1001,18 @@ fn load_cc_object(path: &Path, fixed_120_mbps: bool) -> Result<(Object, &'static
             path.display()
         );
     }
+    Ok(features)
+}
+
+/// Loads skyline_cc.bpf.o with only the struct_ops map this kernel takes, and
+/// returns that map's name. libbpf then loads only the programs that map uses
+/// (bpf_object_adjust_struct_ops_autoload), so the op the other layout lacks
+/// never reaches a kernel that would reject it. An object from before
+/// `skyline_cc_txs` existed has `skyline_cc` alone, which is then the one on
+/// any kernel.
+fn load_cc_object(path: &Path, fixed_120_mbps: bool) -> Result<(Object, &'static str, u32)> {
+    let mut object = open_object(path)?;
+    let features = check_cc_features(path, &object, fixed_120_mbps)?;
     let mut wanted = struct_ops_map_for_kernel();
     if !object
         .maps()
@@ -1024,7 +1030,7 @@ fn load_cc_object(path: &Path, fixed_120_mbps: bool) -> Result<(Object, &'static
     let object = object
         .load()
         .with_context(|| format!("load BPF object {}", path.display()))?;
-    Ok((object, wanted, features & CC_CRUISE_GUARDS != 0))
+    Ok((object, wanted, features))
 }
 
 fn mount_id(path: &Path) -> Option<u64> {
@@ -1100,10 +1106,10 @@ fn verify_bpf_objects(dir: &Path, fixed_120_mbps: bool, staged: Option<&Path>) -
             let path = root.join(&file);
             if name == "skyline_cc" {
                 // Use the same struct_ops map as a real attach.
-                let (_object, map, cruise_guards) = load_cc_object(&path, fixed_120_mbps)
+                let (_object, map, features) = load_cc_object(&path, fixed_120_mbps)
                     .with_context(|| format!("verify {name}"))?;
                 eprintln!("{name}: loaded with struct_ops map {map}");
-                if !cruise_guards && !fixed_120_mbps {
+                if features & CC_CRUISE_GUARDS == 0 && !fixed_120_mbps {
                     eprintln!(
                         "{} does not advertise the current adaptive CRUISE safeguards",
                         path.display()
@@ -1171,6 +1177,7 @@ fn redundancy_message(config: &RedundancyConfig, accelerating: bool) -> String {
 
 struct Daemon {
     config: SkylineConfig,
+    config_path: PathBuf,
     capabilities: CapabilityReport,
     /// Keeps skyline_cc/fq in place between `Enable` and `Drain`. Its thread
     /// is stopped by `Daemon`'s own `Drop`, which runs before any field drops
@@ -1217,7 +1224,7 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn new(mut config: SkylineConfig) -> Result<Self> {
+    fn new(mut config: SkylineConfig, config_path: PathBuf) -> Result<Self> {
         let capabilities = probe_capabilities(&config);
         let rack_rto_defaults = config.rack_rto;
         let module_tuning_defaults = ModuleTuningConfig::from_config(&config);
@@ -1248,6 +1255,7 @@ impl Daemon {
         let guard = Guard::new(&config);
         Ok(Self {
             config,
+            config_path,
             capabilities,
             guard,
             runtime: None,
@@ -1346,7 +1354,7 @@ impl Daemon {
             cc_cruise_guards: self
                 .runtime
                 .as_ref()
-                .map(|runtime| runtime.cc_cruise_guards),
+                .map(|runtime| runtime.cc_features & CC_CRUISE_GUARDS != 0),
             fallback_cc: self.config.fallback_cc.clone(),
             active_flows,
             tc_stats,
@@ -1629,6 +1637,7 @@ impl Daemon {
                 }
                 Ok("rack RTO tuning reset to configuration defaults".to_owned())
             }
+            Request::SetMode { fixed_120_mbps } => self.set_mode(fixed_120_mbps),
             Request::SetModuleConfig { config } => {
                 // Unlike SetRackRto, no `bail!` when `self.runtime` is None:
                 // these coefficients only matter once Skyline Speeder CC is enabled, so
@@ -2340,7 +2349,7 @@ fn main() -> Result<()> {
 
 fn run(arguments: &Arguments) -> Result<()> {
     let config = SkylineConfig::load(&arguments.config)?;
-    let daemon = Daemon::new(config)?;
+    let daemon = Daemon::new(config, arguments.config.clone())?;
     if arguments.validate_only {
         let response = serde_json::to_string_pretty(&daemon.status())?;
         println!("{response}");
@@ -2831,7 +2840,9 @@ mod tests {
         let file_rto = config.rack_rto;
         let file_dscp = config.retransmit_dscp;
 
-        let status = Daemon::new(config).expect("daemon").status();
+        let status = Daemon::new(config, "../../config/speeder.toml".into())
+            .expect("daemon")
+            .status();
         assert!(!status.rack_rto.config.enabled);
         assert!(!status.retransmit_dscp.config.enabled);
         assert_eq!(status.rack_rto.declared, Some(file_rto));
@@ -2852,7 +2863,7 @@ mod tests {
         config.runtime.tc_interface = Some("skyline-none0".to_owned());
         config.runtime.state_path = dir.join("state.json");
         config.runtime.socket_path = dir.join("speeder.sock");
-        Daemon::new(config).expect("daemon")
+        Daemon::new(config, dir.join("speeder.toml")).expect("daemon")
     }
 
     #[test]
@@ -3030,7 +3041,7 @@ mod tests {
 
     /// A fresh directory per test; the crate has no tempfile dependency and
     /// these tests need nothing more.
-    fn scratch_dir(name: &str) -> PathBuf {
+    pub(super) fn scratch_dir(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("skyline-event-log-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

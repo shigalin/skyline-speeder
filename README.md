@@ -77,7 +77,7 @@ cd skyline-speeder
 sudo ./install.sh --check      # preflight only, changes nothing
 sudo ./install.sh              # the published release (builds only where it cannot run)
 sudo ./install.sh --source     # build this tree from source
-sudo ./install.sh --release v0.6.3   # that published release, or stop
+sudo ./install.sh --release v0.6.4   # that published release, or stop
 sudo ./install.sh --source --fixed-120     # opt in to 120 Mbps per connection
 sudo ./install.sh --source --no-fixed-120  # restore adaptive mode
 sudo ./install.sh --reset-tuning     # install or upgrade with the target version's 17 tuning defaults
@@ -91,6 +91,8 @@ To upgrade, run the installer again. It drains live flows for up to 60 seconds a
 **Day to day:**
 
 ```bash
+sudo ssctl mode fixed-120                       # select and save 120 Mbps per connection
+sudo ssctl mode adaptive                        # restore and save adaptive mode
 sudo ssctl drain                                # graceful detach: new connections go to fallback_cc
 sudo ssctl enable                               # attach again
 sudo ssctl enable --all-off                     # skyline_cc with every module off: a baseline for comparisons
@@ -98,7 +100,9 @@ sudo ssctl set-redundancy --disable             # stop sending first flights twi
 sudo ssctl set-module-config --max-pacing-mbps 500   # absolute: every flag left out goes back to its default
 ```
 
-The shipped defaults are tuned values, and most deployments should change nothing. An `ssctl set-*` change lasts until the daemon restarts; to keep it, put it in `/etc/skyline-speeder/speeder.toml`.
+Starting with v0.6.4, `ssctl mode` applies and saves the selected mode without a reinstall or restart. When upgrading from an older release, update both binaries and the systemd unit where applicable.
+
+The shipped defaults are tuned values, and most deployments should change nothing. An `ssctl set-module-config` change lasts until the daemon restarts; to keep it, put it in `/etc/skyline-speeder/speeder.toml`.
 
 **Documentation:**
 

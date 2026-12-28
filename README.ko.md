@@ -77,7 +77,7 @@ cd skyline-speeder
 sudo ./install.sh --check      # 사전 점검만 수행, 시스템은 변경하지 않음
 sudo ./install.sh              # 공개 릴리스 설치 (릴리스를 실행할 수 없는 환경에서만 빌드)
 sudo ./install.sh --source     # 현재 소스 트리를 빌드해서 설치
-sudo ./install.sh --release v0.6.3   # 지정한 공개 릴리스 설치, 불가능하면 중단
+sudo ./install.sh --release v0.6.4   # 지정한 공개 릴리스 설치, 불가능하면 중단
 sudo ./install.sh --source --fixed-120     # 연결당 120 Mbps로 고정
 sudo ./install.sh --source --no-fixed-120  # 기본 적응형 모드로 복원
 sudo ./install.sh --reset-tuning     # 설치 또는 업그레이드 시 대상 버전의 기본값 17개 적용
@@ -91,6 +91,8 @@ sudo ./install.sh --uninstall --restore-pre-install   # 제거 후 설치 전의
 **일상 운영:**
 
 ```bash
+sudo ssctl mode fixed-120                       # 연결당 120 Mbps로 고정하고 저장
+sudo ssctl mode adaptive                        # 적응형 모드로 복원하고 저장
 sudo ssctl drain                                # 정상 분리(graceful detach): 새 연결은 fallback_cc 사용
 sudo ssctl enable                               # 다시 적용
 sudo ssctl enable --all-off                     # 모든 모듈을 끈 skyline_cc: 비교용 기준선
@@ -98,7 +100,9 @@ sudo ssctl set-redundancy --disable             # 첫 플라이트 중복 전송
 sudo ssctl set-module-config --max-pacing-mbps 500   # 전체 덮어쓰기: 지정하지 않은 플래그는 기본값으로 되돌아감
 ```
 
-기본값은 튜닝을 거친 값이므로 대부분의 환경에서는 그대로 두면 됩니다. `ssctl set-*`로 바꾼 설정은 데몬이 재시작될 때까지만 유지되므로, 계속 쓰려면 `/etc/skyline-speeder/speeder.toml`에 반영하세요.
+v0.6.4부터 `ssctl mode`로 재설치나 재시작 없이 모드를 전환하고 저장할 수 있습니다. 이전 버전에서는 먼저 클라이언트와 데몬을 업데이트하고 systemd를 사용한다면 서비스 유닛도 업데이트하세요.
+
+기본값은 튜닝을 거친 값이므로 대부분의 환경에서는 그대로 두면 됩니다. `ssctl set-module-config`로 바꾼 설정은 데몬이 재시작될 때까지만 유지되므로, 계속 쓰려면 `/etc/skyline-speeder/speeder.toml`에 반영하세요.
 
 **문서**(영문):
 

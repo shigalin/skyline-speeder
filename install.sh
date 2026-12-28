@@ -3664,8 +3664,7 @@ if [ -x /usr/local/sbin/skyline-speederd ]; then
 fi
 if svc_active skyline-speederd; then
     UPGRADE=1
-    # The restart drops every override made with ssctl (they live only in the
-    # daemon's memory). Keep the old state in the log so it can be re-applied.
+    # Keep the old state in the log so unsaved overrides can be re-applied.
     log "upgrade: skyline-speederd ${OLD_VERSION:-(version unknown)} is running; its ssctl status --json:"
     OLD_STATUS=$(ssctl_status_json)
     printf '%s\n' "$OLD_STATUS" >>"$LOG"
@@ -4480,8 +4479,8 @@ if [ "$HAD_BINARY" -eq 1 ]; then
     fi
 fi
 
-# Settings made with ssctl live only in the old daemon's memory.
-RESTART_ROW="live ssctl settings did not carry over (old status in the log)"
+# ssctl mode saves its choice in speeder.toml.
+RESTART_ROW="unsaved ssctl settings did not carry over (old status in the log)"
 
 # --- 10. summary helpers ----------------------------------------------------
 row() { printf '     %-19s %s\n' "$1" "$2" >&3; }

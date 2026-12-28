@@ -43,9 +43,25 @@ struct Arguments {
     command: Command,
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum SendMode {
+    Adaptive,
+    #[value(name = "fixed-120")]
+    Fixed120,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     Validate,
+    /// Switch the send mode online and save it across restarts.
+    ///
+    /// Leaves modules and tuning untouched. Fixed 120 Mb/s per connection
+    /// requires adaptive-cwnd and pacing and does not back off on congestion.
+    #[command(visible_alias = "set-mode")]
+    Mode {
+        #[arg(value_enum)]
+        mode: SendMode,
+    },
     /// Attach skyline_cc, make it the host default, and arm the guard.
     ///
     /// The guard puts the congestion control -- and, with [guard] qdisc =
@@ -265,6 +281,9 @@ fn finite(text: &str) -> Result<f64, String> {
 fn request(command: Command) -> Request {
     match command {
         Command::Validate => Request::Validate,
+        Command::Mode { mode } => Request::SetMode {
+            fixed_120_mbps: matches!(mode, SendMode::Fixed120),
+        },
         Command::Enable { modules, all_off } => Request::Enable {
             modules: if all_off { Some(Vec::new()) } else { modules },
         },
@@ -532,6 +551,23 @@ mod tests {
         CapabilityReport, GuardStatus, RackRtoStatus, RackTuningConfig, RackTuningStatus,
         RedundancyStatus, RetransmitDscpStatus, RuntimeStatus, SkylineConfig, SkylineMetrics,
     };
+
+    #[test]
+    fn mode_only_sends_the_requested_switch() {
+        for (command, mode, expected) in [
+            ("mode", "fixed-120", true),
+            ("mode", "adaptive", false),
+            ("set-mode", "adaptive", false),
+        ] {
+            let args = Arguments::try_parse_from(["ssctl", command, mode, "--json"]).unwrap();
+            assert!(args.json);
+            assert_eq!(
+                serde_json::to_value(request(args.command)).unwrap(),
+                serde_json::json!({"command": "set-mode", "fixed_120_mbps": expected})
+            );
+        }
+        assert!(Arguments::try_parse_from(["ssctl", "mode", "off"]).is_err());
+    }
 
     #[test]
     fn version_flag_is_recognised() {

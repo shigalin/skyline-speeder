@@ -72,16 +72,26 @@ sudo ssctl status
 
 ### Optional fixed 120 Mbps per connection
 
-Use one of these commands from a checkout that supports the switch.
+On an installed host with a matching `ssctl` and daemon that support `mode`,
+choose one of the first two commands. No reinstall or service restart is needed.
 
 ```bash
-sudo ./install.sh --source --fixed-120       # enable fixed mode
-sudo ./install.sh --source --no-fixed-120    # restore adaptive mode
+sudo ssctl mode fixed-120                    # save and select 120 Mbps per connection
+sudo ssctl mode adaptive                     # save and restore the default algorithm
 sudo ssctl status                           # check the selected mode
 sudo ssctl flows                            # inspect the target and caps
 ```
 
-The installer saves `fixed_120_mbps` at the top level of
+Only the mode is saved. Live tuning and values saved in the file stay separate.
+Existing connections switch at their next round boundary. The command neither
+attaches a detached daemon nor enables missing modules. To check the selection
+even while detached, inspect `status.fixed_120_mbps` in `ssctl status --json`.
+The mode command requires v0.6.4 or later. Upgrade both binaries
+and, on systemd, the service unit once before using it. See [DEPLOY.md](../DEPLOY.md)
+for custom configuration paths and write access.
+
+At install or upgrade, `--fixed-120` and `--no-fixed-120` select the same modes.
+Both the installer and `ssctl mode` use the top-level `fixed_120_mbps` key in
 `/etc/skyline-speeder/speeder.toml`. New installs and files missing the key
 use `false`. Omitting both flags on upgrade preserves the existing choice,
 even with `--reset-tuning`. This switch is independent of `ssctl set-module-config`.

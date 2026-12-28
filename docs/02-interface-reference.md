@@ -18,8 +18,8 @@ At run time Skyline Speeder consists of a daemon, `skyline-speederd`, and a comm
   installer's new objects and each BPF object the service will keep from a custom directory.
   The installer prepares the destination directories first) and `--version`.
 - `ssctl` is a one-shot command client for `skyline-speederd`: each invocation opens one connection, sends one JSON
-  request, reads one line of JSON response, and exits. All state is kept in the `skyline-speederd` process; `ssctl`
-  itself holds no state.
+  request, reads one line of JSON response, and exits. The daemon maintains live state and saves
+  explicit send-mode changes in its configuration file.
 - After a successful `ssctl enable` and until the next `ssctl drain`, `skyline-speederd` also periodically checks, in the
   background, and keeps in place the host-wide default congestion control and the `fq` qdisc (the guard); see
   section 9.
@@ -69,6 +69,20 @@ exited with 101, which under `set -o pipefail` turned a successful check into a 
 > `ssctl` (one that does not know `--json`).
 
 ### 2.2 Feature switches (M1-M4 ablation)
+
+`ssctl mode adaptive` and `ssctl mode fixed-120` (alias `set-mode`) select and persist the
+send mode without restarting the service. The daemon changes only the top-level
+`fixed_120_mbps` key in its own `--config` file. It does not save live tuning, reload
+other file edits, change modules or attach a detached controller. New connections
+use the selected mode immediately. Existing connections adopt it at their next round
+boundary. Repeating the current choice does not start another generation.
+
+The wire request for fixed mode is `{"command":"set-mode","fixed_120_mbps":true}`. Fixed mode
+requires a compatible CC object on disk and, when attached, in memory. It remains
+inactive if M2 or M4 is off. The command reports a failure if it cannot save the
+choice or publish it. If publication fails, the daemon restores the previous file.
+If a concurrent edit or filesystem error prevents rollback, the error identifies
+the retained file. Check both files before restarting.
 
 | Command | Purpose |
 |---|---|
@@ -144,7 +158,7 @@ socket: after connecting, the client writes one line holding the JSON serialisat
 
 Request variants (one-to-one with the `ssctl` subcommands, see section 2): `validate` / `enable` /
 `disable-module` / `status` / `flows` / `snapshot` (refused from 0.6.0 on: `ssctl snapshot` sends `status`) / `drain` /
-`set-rack-rto` / `reset-rack-rto` / `set-module-config` /
+`set-mode` / `set-rack-rto` / `reset-rack-rto` / `set-module-config` /
 `reset-module-config` / `set-retransmit-dscp` / `reset-retransmit-dscp` /
 `set-redundancy` / `reset-redundancy`. There is also a `shutdown` that `ssctl` does not send: when the daemon receives
 SIGTERM/SIGINT it sends it to itself over its own socket to leave the accept loop; any client that can open this socket
@@ -444,9 +458,9 @@ available in adaptive mode. See section 6 of `03-design.md`.
 
 | Field | Type | Description | Online override |
 |---|---|---|---|
-| `generation` | u32 | Configuration generation counter, must be non-zero; incremented automatically by every `enable`, `disable`, `set-`/`reset-module-config` and `set-`/`reset-rack-rto` (the DSCP marking and first-flight redundancy commands do not increment it: their configurations carry no generation number). The BPF side uses it to mark which generation of the configuration each connection is using (the old and new generations in type 11 events); preventing reads of half-old, half-new configuration relies on a separate sequence number, see `docs/03-design.md` section 11 | No (maintained internally) |
+| `generation` | u32 | Configuration generation counter, must be non-zero; incremented on a change of send mode and automatically by every `enable`, `disable`, `set-`/`reset-module-config` and `set-`/`reset-rack-rto` (the DSCP marking and first-flight redundancy commands do not increment it: their configurations carry no generation number). The BPF side uses it to mark which generation of the configuration each connection is using (the old and new generations in type 11 events); preventing reads of half-old, half-new configuration relies on a separate sequence number, see `docs/03-design.md` section 11 | No (maintained internally) |
 | `enabled_modules` | string[] | The subset of M1-M4 modules enabled at startup, with values `early-loss`/`adaptive-cwnd`/`loss-classifier`/`pacing` | Yes (`ssctl enable`) |
-| `fixed_120_mbps` | bool | Opt in to 120 Mbps per TCP connection with M2 and M4. Defaults to `false` when absent. The installer can persist either choice independently of the 17 tuning fields. | No (restart after editing) |
+| `fixed_120_mbps` | bool | Opt in to 120 Mbps per TCP connection with M2 and M4. Defaults to `false` when absent. Independent of the 17 tuning fields. | Yes, `ssctl mode` also saves the choice. Restart after manual edits. |
 | `prr_pacing_enabled` | bool | Switch for the framework-level PRR reimplementation, independent of the four modules above -- in effect by default even when `enabled_modules` is empty (it corrects the problem that "bypassing the kernel's PRR leaves the baseline no longer like-for-like"; it is not an optional feature). With M2 on this path is never executed | Yes (`set-module-config`) |
 | `auto_pacing_enabled` | bool | The pacing rate cap used when M4 is off, equivalent to the kernel's default behaviour; an independent switch, with the same semantics as above | Yes (`set-module-config`) |
 | `fallback_cc` | string | Name of the congestion control algorithm new connections use when `skyline_cc` is not enabled or has been removed (written before every attach by enable, by `ssctl drain` and by the enable unit's ExecStop); must be an algorithm registered in the kernel, or a module `tcp_<name>` the kernel can load automatically, and must not be `skyline_cc` (drain writes it first and then unregisters skyline_cc; rejected from 0.5.2 on). The template value is `cubic`; `install.sh` substitutes the algorithm chosen by the boot-time sysctl configuration, in a configuration it creates and on every later run while the value is still its own choice -- a value set by hand is kept (see `DEPLOY.md` section 2.4) | No |

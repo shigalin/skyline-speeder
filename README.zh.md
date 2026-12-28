@@ -77,7 +77,7 @@ cd skyline-speeder
 sudo ./install.sh --check      # 只做预检，不改动系统
 sudo ./install.sh              # 安装发布版（本机跑不了时才从源码构建）
 sudo ./install.sh --source     # 用当前源码构建
-sudo ./install.sh --release v0.6.3   # 安装指定的发布版，装不了就中止
+sudo ./install.sh --release v0.6.4   # 安装指定的发布版，装不了就中止
 sudo ./install.sh --source --fixed-120     # 开启每条连接固定 120 Mbps
 sudo ./install.sh --source --no-fixed-120  # 恢复默认自适应模式
 sudo ./install.sh --reset-tuning     # 安装或升级时，采用目标版本的 17 项默认调参值
@@ -91,6 +91,8 @@ sudo ./install.sh --uninstall --restore-pre-install   # 卸载，并恢复安装
 **日常操作：**
 
 ```bash
+sudo ssctl mode fixed-120                       # 切换并保存每条连接固定 120 Mbps
+sudo ssctl mode adaptive                        # 切换并保存默认自适应模式
 sudo ssctl drain                                # 平滑停用：新连接改走 fallback_cc
 sudo ssctl enable                               # 重新挂载
 sudo ssctl enable --all-off                     # 所有模块都关掉的 skyline_cc，做对比基线用
@@ -98,7 +100,9 @@ sudo ssctl set-redundancy --disable             # 关闭首段数据双发，出
 sudo ssctl set-module-config --max-pacing-mbps 500   # 整体覆盖：没写到的参数一律恢复默认
 ```
 
-默认参数已经调好，绝大多数场景无需改动。`ssctl set-*` 的改动在守护进程重启后失效；想长期保留，请写进 `/etc/skyline-speeder/speeder.toml`。
+从 v0.6.4 起，`ssctl mode` 可在线切换并保存模式，无需重装或重启。旧版用户需先升级客户端和守护进程，使用 systemd 时还需同步更新服务单元。
+
+默认参数已经调好，绝大多数场景无需改动。`ssctl set-module-config` 的改动在守护进程重启后失效；想长期保留，请写进 `/etc/skyline-speeder/speeder.toml`。
 
 **文档**（英文）：
 

@@ -77,7 +77,7 @@ cd skyline-speeder
 sudo ./install.sh --check      # vérifications préalables uniquement, aucune modification
 sudo ./install.sh              # la version publiée (compilée sur place seulement si elle ne peut pas tourner)
 sudo ./install.sh --source     # compiler cette arborescence depuis les sources
-sudo ./install.sh --release v0.6.3   # exactement cette version publiée, sinon abandon
+sudo ./install.sh --release v0.6.4   # exactement cette version publiée, sinon abandon
 sudo ./install.sh --source --fixed-120     # activer 120 Mbit/s par connexion
 sudo ./install.sh --source --no-fixed-120  # rétablir le mode adaptatif
 sudo ./install.sh --reset-tuning     # installer ou mettre à niveau avec les 17 valeurs par défaut de la version cible
@@ -91,6 +91,8 @@ Pour mettre à jour, relancez l'installateur : il draine les flux en cours pend
 **Au quotidien :**
 
 ```bash
+sudo ssctl mode fixed-120                       # fixer et enregistrer 120 Mbit/s par connexion
+sudo ssctl mode adaptive                        # rétablir et enregistrer le mode adaptatif
 sudo ssctl drain                                # détachement en douceur : les nouvelles connexions passent sur fallback_cc
 sudo ssctl enable                               # rattacher
 sudo ssctl enable --all-off                     # skyline_cc, tous modules désactivés : base de référence pour les comparaisons
@@ -98,7 +100,9 @@ sudo ssctl set-redundancy --disable             # ne plus doubler les premières
 sudo ssctl set-module-config --max-pacing-mbps 500   # réglage absolu : toute option omise reprend sa valeur par défaut
 ```
 
-Les valeurs livrées par défaut sont déjà ajustées : dans la plupart des déploiements, il n'y a rien à modifier. Un changement fait avec `ssctl set-*` vaut jusqu'au prochain redémarrage du démon ; pour le rendre permanent, reportez-le dans `/etc/skyline-speeder/speeder.toml`.
+Depuis la v0.6.4, `ssctl mode` change et enregistre le mode sans réinstallation ni redémarrage. Depuis une version antérieure, mettez d’abord à jour le client, le démon et, le cas échéant, l’unité systemd.
+
+Les valeurs livrées par défaut sont déjà ajustées : dans la plupart des déploiements, il n'y a rien à modifier. Un changement fait avec `ssctl set-module-config` vaut jusqu'au prochain redémarrage du démon ; pour le rendre permanent, reportez-le dans `/etc/skyline-speeder/speeder.toml`.
 
 **Documentation** (en anglais) :
 

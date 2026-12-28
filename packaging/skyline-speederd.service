@@ -38,6 +38,8 @@ RuntimeDirectory=skyline-speeder
 StateDirectory=skyline-speeder
 StateDirectoryMode=0700
 ReadWritePaths=-/sys/fs/bpf/skyline-speeder -/sys/fs/cgroup/skyline-speeder
+# ssctl mode stages and atomically replaces speeder.toml in this directory.
+ReadWritePaths=-/etc/skyline-speeder
 PrivateTmp=true
 
 [Install]

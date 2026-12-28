@@ -645,6 +645,28 @@ pub struct SkylineConfig {
 }
 
 impl SkylineConfig {
+    /// Edit just the top-level switch, including in files with quoted keys.
+    /// The live configuration may contain temporary changes, so never use
+    /// its serialization to replace the operator's file.
+    pub fn with_send_mode(content: &str, fixed: bool) -> Result<String, ConfigError> {
+        #[derive(Deserialize)]
+        struct Mode {
+            fixed_120_mbps: Option<toml::Spanned<bool>>,
+        }
+
+        let text = content.trim_start_matches('\u{feff}');
+        let mode: Mode = toml::from_str(text).map_err(ConfigError::Parse)?;
+        let mut edited = text.to_owned();
+        if let Some(value) = mode.fixed_120_mbps {
+            edited.replace_range(value.span(), if fixed { "true" } else { "false" });
+        } else if fixed {
+            let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            edited.insert_str(0, &format!("fixed_120_mbps = true{newline}"));
+        }
+        edited.insert_str(0, &content[..content.len() - text.len()]);
+        Ok(edited)
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
         let content = fs::read_to_string(path)
@@ -1650,6 +1672,10 @@ pub const FLOW_ROWS_MAX: usize = 50;
 #[serde(tag = "command", rename_all = "kebab-case")]
 pub enum Request {
     Validate,
+    /// Persist this setting alone and publish it to a running attachment.
+    SetMode {
+        fixed_120_mbps: bool,
+    },
     Enable {
         modules: Option<Vec<Module>>,
     },
@@ -2135,6 +2161,27 @@ mod tests {
         // Round-trip: extracting again must reproduce the same struct.
         let round_tripped = ModuleTuningConfig::from_config(&config);
         assert_eq!(round_tripped, tuning);
+    }
+
+    #[test]
+    fn editing_send_mode_preserves_the_surrounding_toml() {
+        let legacy = "\u{feff}# fixed_120_mbps = false\r\n[guard]\r\ninterval_s = 9\r\n";
+        assert_eq!(
+            SkylineConfig::with_send_mode(legacy, false).unwrap(),
+            legacy
+        );
+        assert_eq!(
+            SkylineConfig::with_send_mode(legacy, true).unwrap(),
+            legacy.replacen('#', "fixed_120_mbps = true\r\n#", 1)
+        );
+        let file = "\u{feff}# true\r\n  \"fi\\u0078ed_120_mbps\"  = false # false\r\n";
+        let enabled = SkylineConfig::with_send_mode(file, true).unwrap();
+        assert_eq!(enabled, file.replacen("= false", "= true", 1));
+        assert_eq!(
+            SkylineConfig::with_send_mode(&enabled, false).unwrap(),
+            file
+        );
+        assert!(SkylineConfig::with_send_mode("fixed_120_mbps = 1", true).is_err());
     }
 
     #[test]

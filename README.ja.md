@@ -77,7 +77,7 @@ cd skyline-speeder
 sudo ./install.sh --check      # 事前チェックのみ（何も変更しない）
 sudo ./install.sh              # 公開リリースを導入（実行できない環境でのみビルド）
 sudo ./install.sh --source     # このツリーをソースからビルド
-sudo ./install.sh --release v0.6.3   # 指定した公開リリースを導入（できなければ中止）
+sudo ./install.sh --release v0.6.4   # 指定した公開リリースを導入（できなければ中止）
 sudo ./install.sh --source --fixed-120     # 接続ごとに 120 Mbps に固定
 sudo ./install.sh --source --no-fixed-120  # 既定の自動調整に戻す
 sudo ./install.sh --reset-tuning     # インストールまたは更新時に対象バージョンの既定値 17 項目を適用
@@ -91,6 +91,8 @@ sudo ./install.sh --uninstall --restore-pre-install   # 削除し、輻輳制御
 **日常の運用：**
 
 ```bash
+sudo ssctl mode fixed-120                       # 接続ごとに 120 Mbps に固定して保存
+sudo ssctl mode adaptive                        # 自動調整に戻して保存
 sudo ssctl drain                                # グレースフルに切り離す（新規接続は fallback_cc を使用）
 sudo ssctl enable                               # 再アタッチ
 sudo ssctl enable --all-off                     # 全モジュール無効の skyline_cc（比較用のベースライン）
@@ -98,7 +100,9 @@ sudo ssctl set-redundancy --disable             # 冒頭データの二重送信
 sudo ssctl set-module-config --max-pacing-mbps 500   # 丸ごと上書き：省略したフラグはすべて既定値に戻る
 ```
 
-同梱の既定値はチューニング済みの値なので、ほとんどの環境では変更不要です。`ssctl set-*` による変更はデーモンを再起動するまで有効です。永続化するには `/etc/skyline-speeder/speeder.toml` に記述してください。
+v0.6.4 以降は `ssctl mode` で再インストールや再起動なしにモードを切り替えて保存できます。旧版から移行する場合は、先にクライアントとデーモンを更新し、systemd を使用している場合はユニットファイルも更新してください。
+
+同梱の既定値はチューニング済みの値なので、ほとんどの環境では変更不要です。`ssctl set-module-config` による変更はデーモンを再起動するまで有効です。永続化するには `/etc/skyline-speeder/speeder.toml` に記述してください。
 
 **ドキュメント**（英語）：
 
