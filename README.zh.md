@@ -77,7 +77,7 @@ cd skyline-speeder
 sudo ./install.sh --check      # 只做预检，不改动系统
 sudo ./install.sh              # 安装发布版（本机跑不了时才从源码构建）
 sudo ./install.sh --source     # 用当前源码构建
-sudo ./install.sh --release v0.6.2   # 安装指定的发布版，装不了就中止
+sudo ./install.sh --release v0.6.3   # 安装指定的发布版，装不了就中止
 sudo ./install.sh --source --fixed-120     # 开启每条连接固定 120 Mbps
 sudo ./install.sh --source --no-fixed-120  # 恢复默认自适应模式
 sudo ./install.sh --reset-tuning     # 安装或升级时，采用目标版本的 17 项默认调参值

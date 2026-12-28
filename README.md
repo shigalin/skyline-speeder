@@ -77,7 +77,7 @@ cd skyline-speeder
 sudo ./install.sh --check      # preflight only, changes nothing
 sudo ./install.sh              # the published release (builds only where it cannot run)
 sudo ./install.sh --source     # build this tree from source
-sudo ./install.sh --release v0.6.2   # that published release, or stop
+sudo ./install.sh --release v0.6.3   # that published release, or stop
 sudo ./install.sh --source --fixed-120     # opt in to 120 Mbps per connection
 sudo ./install.sh --source --no-fixed-120  # restore adaptive mode
 sudo ./install.sh --reset-tuning     # install or upgrade with the target version's 17 tuning defaults

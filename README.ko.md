@@ -77,7 +77,7 @@ cd skyline-speeder
 sudo ./install.sh --check      # 사전 점검만 수행, 시스템은 변경하지 않음
 sudo ./install.sh              # 공개 릴리스 설치 (릴리스를 실행할 수 없는 환경에서만 빌드)
 sudo ./install.sh --source     # 현재 소스 트리를 빌드해서 설치
-sudo ./install.sh --release v0.6.2   # 지정한 공개 릴리스 설치, 불가능하면 중단
+sudo ./install.sh --release v0.6.3   # 지정한 공개 릴리스 설치, 불가능하면 중단
 sudo ./install.sh --source --fixed-120     # 연결당 120 Mbps로 고정
 sudo ./install.sh --source --no-fixed-120  # 기본 적응형 모드로 복원
 sudo ./install.sh --reset-tuning     # 설치 또는 업그레이드 시 대상 버전의 기본값 17개 적용

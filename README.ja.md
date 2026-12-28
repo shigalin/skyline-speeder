@@ -77,7 +77,7 @@ cd skyline-speeder
 sudo ./install.sh --check      # 事前チェックのみ（何も変更しない）
 sudo ./install.sh              # 公開リリースを導入（実行できない環境でのみビルド）
 sudo ./install.sh --source     # このツリーをソースからビルド
-sudo ./install.sh --release v0.6.2   # 指定した公開リリースを導入（できなければ中止）
+sudo ./install.sh --release v0.6.3   # 指定した公開リリースを導入（できなければ中止）
 sudo ./install.sh --source --fixed-120     # 接続ごとに 120 Mbps に固定
 sudo ./install.sh --source --no-fixed-120  # 既定の自動調整に戻す
 sudo ./install.sh --reset-tuning     # インストールまたは更新時に対象バージョンの既定値 17 項目を適用

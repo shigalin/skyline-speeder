@@ -77,7 +77,7 @@ cd skyline-speeder
 sudo ./install.sh --check      # vérifications préalables uniquement, aucune modification
 sudo ./install.sh              # la version publiée (compilée sur place seulement si elle ne peut pas tourner)
 sudo ./install.sh --source     # compiler cette arborescence depuis les sources
-sudo ./install.sh --release v0.6.2   # exactement cette version publiée, sinon abandon
+sudo ./install.sh --release v0.6.3   # exactement cette version publiée, sinon abandon
 sudo ./install.sh --source --fixed-120     # activer 120 Mbit/s par connexion
 sudo ./install.sh --source --no-fixed-120  # rétablir le mode adaptatif
 sudo ./install.sh --reset-tuning     # installer ou mettre à niveau avec les 17 valeurs par défaut de la version cible

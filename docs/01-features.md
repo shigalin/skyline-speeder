@@ -26,7 +26,7 @@ and runs its `install.sh`.
 >
 > ```bash
 > curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --source           # build from source on this host
-> curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --ref v0.6.2 --release v0.6.2   # pin both the installer and the prebuilt package
+> curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | sudo bash -s -- --ref v0.6.3 --release v0.6.3   # pin both the installer and the prebuilt package
 > ```
 >
 > Installers up to and including v0.4.0 built from source by default and needed `--prebuilt` for the release; the one-line install runs the installer of the latest release, so it has the new default already (`--ref main` takes the one on `main`). `--prebuilt` still works and now means "the release or nothing": on a host that cannot run it, it stops instead of building.
