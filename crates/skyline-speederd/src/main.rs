@@ -64,6 +64,8 @@ struct BpfRuntime {
     /// The struct_ops map `load_cc_object()` created for this kernel. The
     /// other one is not created, and `Object::maps()` does not list it.
     struct_ops_map: &'static str,
+    /// Read from the loaded file, which may be a retained ABI 9 object.
+    cc_cruise_guards: bool,
 }
 
 impl BpfRuntime {
@@ -86,7 +88,8 @@ impl BpfRuntime {
         // happened to be. `Request::Enable` raises it to skyline_cc only after
         // the attach succeeds.
         set_default_congestion_control(&config.fallback_cc)?;
-        let (mut cc_object, struct_ops_map) = load_cc_object(&cc_path, config.fixed_120_mbps)?;
+        let (mut cc_object, struct_ops_map, cc_cruise_guards) =
+            load_cc_object(&cc_path, config.fixed_120_mbps)?;
         let mut runtime = Self {
             objects: Vec::new(),
             links: Vec::new(),
@@ -95,6 +98,7 @@ impl BpfRuntime {
             threads: Vec::new(),
             samples: Arc::new(Mutex::new(MetricsSamples::default())),
             struct_ops_map,
+            cc_cruise_guards,
         };
         update_config_maps(&mut cc_object, config, runtime.config_seq)?;
         let struct_ops_link = {
@@ -951,6 +955,8 @@ fn struct_ops_map_for_kernel() -> &'static str {
 /// a map of every data section and names one of a custom `.rodata.*` section
 /// after the section itself.
 const ABI_SECTION: &str = ".rodata.abi";
+// SKYLINE_CC_CRUISE_GUARDS in skyline_cc.bpf.c, never a module switch.
+const CC_CRUISE_GUARDS: u32 = 1 << 31;
 
 /// Word zero is the ABI version. Older ABI 9 objects lack the feature word.
 fn object_abi_word(object: &OpenObject, index: usize) -> Option<u32> {
@@ -990,13 +996,12 @@ fn check_object_abi(path: &Path, version: Option<u32>) -> Result<()> {
 /// never reaches a kernel that would reject it. An object from before
 /// `skyline_cc_txs` existed has `skyline_cc` alone, which is then the one on
 /// any kernel.
-fn load_cc_object(path: &Path, fixed_120_mbps: bool) -> Result<(Object, &'static str)> {
+fn load_cc_object(path: &Path, fixed_120_mbps: bool) -> Result<(Object, &'static str, bool)> {
     let mut object = open_object(path)?;
     check_object_abi(path, object_abi_word(&object, 0))?;
+    let features = object_abi_word(&object, 1).unwrap_or(0);
     // M2 and M4 can be enabled later without reloading the object.
-    if fixed_120_mbps
-        && object_abi_word(&object, 1).unwrap_or(0) & FeatureMask::FIXED_120_MBPS.bits() == 0
-    {
+    if fixed_120_mbps && features & FeatureMask::FIXED_120_MBPS.bits() == 0 {
         bail!(
             "{} does not support fixed_120_mbps: install the matching BPF objects in runtime.bpf_dir",
             path.display()
@@ -1019,7 +1024,7 @@ fn load_cc_object(path: &Path, fixed_120_mbps: bool) -> Result<(Object, &'static
     let object = object
         .load()
         .with_context(|| format!("load BPF object {}", path.display()))?;
-    Ok((object, wanted))
+    Ok((object, wanted, features & CC_CRUISE_GUARDS != 0))
 }
 
 fn mount_id(path: &Path) -> Option<u64> {
@@ -1087,7 +1092,7 @@ fn uses_staged_bpf(live: &Path, file: &str) -> bool {
 fn verify_bpf_objects(dir: &Path, fixed_120_mbps: bool, staged: Option<&Path>) -> Result<()> {
     // The service starts in /. Check custom objects individually since only
     // some of them may link back to the files installed by this upgrade.
-    let live = (staged.is_some() && fixed_120_mbps).then(|| Path::new("/").join(dir));
+    let live = staged.map(|_| Path::new("/").join(dir));
     for name in ["skyline_cc", "skyline_policy", "skyline_tc"] {
         let file = format!("{name}.bpf.o");
         let custom = live.as_deref().filter(|d| !uses_staged_bpf(d, &file));
@@ -1095,9 +1100,15 @@ fn verify_bpf_objects(dir: &Path, fixed_120_mbps: bool, staged: Option<&Path>) -
             let path = root.join(&file);
             if name == "skyline_cc" {
                 // Use the same struct_ops map as a real attach.
-                let (_object, map) = load_cc_object(&path, fixed_120_mbps)
+                let (_object, map, cruise_guards) = load_cc_object(&path, fixed_120_mbps)
                     .with_context(|| format!("verify {name}"))?;
                 eprintln!("{name}: loaded with struct_ops map {map}");
+                if !cruise_guards && !fixed_120_mbps {
+                    eprintln!(
+                        "{} does not advertise the current adaptive CRUISE safeguards",
+                        path.display()
+                    );
+                }
             } else {
                 load_object(&path).with_context(|| format!("verify {name}"))?;
             }
@@ -1332,6 +1343,10 @@ impl Daemon {
             generation: self.config.generation,
             modules: self.config.enabled_modules.clone(),
             fixed_120_mbps: self.config.fixed_120_mbps,
+            cc_cruise_guards: self
+                .runtime
+                .as_ref()
+                .map(|runtime| runtime.cc_cruise_guards),
             fallback_cc: self.config.fallback_cc.clone(),
             active_flows,
             tc_stats,

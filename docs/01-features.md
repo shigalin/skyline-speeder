@@ -109,7 +109,7 @@ The shipped defaults are tuned values; **most deployments should change nothing.
 | Feature | Default | What it does | Switch |
 |---|---|---|---|
 | [skyline_cc and its modules](#modules) | on, for every new TCP connection | sets window and pacing from measured bandwidth | `ssctl enable`, `ssctl drain` |
-| [Coefficients](#coefficients) | tuned values | baseline gains, adaptive CRUISE allowance, guardrail, caps and startup behaviour | `ssctl set-module-config` |
+| [Coefficients](#coefficients) | tuned values | baseline gains, adaptive CRUISE allowance, guardrail, caps and startup behaviour. The kernel can impose a lower window cap. | `ssctl set-module-config` |
 | [Fixed rate](#fixed-rate) | off | targets 120 Mbps per TCP connection with M2 and M4 enabled. `ssctl flows` lists all 17 configured tuning values separately. | `--fixed-120` or `--no-fixed-120` at install or upgrade |
 | [First-flight redundancy](#first-flight-redundancy) | on | sends each connection's handshake and first 64 KiB twice | `ssctl set-redundancy` |
 | [Drift guard](#drift-guard) | on, every 5 s | keeps skyline_cc and `fq` in place | `[guard]` |
@@ -182,7 +182,14 @@ With adaptive cwnd and pacing enabled, the gains shown by `ssctl flows` are conf
 At the defaults, short queues can raise the CRUISE pacing gain from 1.10 to 1.30. Ordinary queueing
 can allow 0.975 instead of 0.80 and extra window room. A fresh CE mark, delay above twice the
 threshold or TCP recovery blocks that allowance. The kernel window clamp takes precedence over
-the configured minimum. See [the adaptive model](03-design.md#6-m2-adaptive-cwnd).
+the configured minimum, even if the kernel cap is below four packets.
+When a connection adopts a lower pacing cap, it applies immediately even
+if the switching ACK has no usable bandwidth sample. See [the adaptive model](03-design.md#6-m2-adaptive-cwnd).
+
+An upgrade can retain an older CC object in a custom `runtime.bpf_dir`.
+The daemon reads the object's capability marker at load time. When the
+current safeguards cannot be confirmed, `ssctl status` and `ssctl flows`
+warn on the adaptive path. Check the object before relying on the new behaviour.
 
 > [!CAUTION]
 > `set-module-config` replaces **all 17 values**. Omitted parameters revert to the CLI's built-in defaults. Check `ssctl flows` first and pass every value you want to keep. Use `ssctl reset-module-config` to restore the values loaded from the config file.
@@ -322,7 +329,7 @@ From 0.5.0, a misspelt key or one in the wrong section fails `--validate-only`, 
 | host default cc | `net.ipv4.tcp_congestion_control`: what new connections get |
 | fallback on drain | `fallback_cc`: what new connections get after `ssctl drain`; the installer sets it to the one the host's sysctl files select at boot, when this kernel has it -- on a fresh install, and again on every upgrade or reinstall unless you set it yourself |
 | modules | A tick means the module acts on traffic now. In fixed mode M3 stays unticked even when configured, since the sender skips loss compensation. Nothing is ticked while detached. |
-| send mode | Adaptive or fixed 120 Mb/s. A fixed setting without both required modules is shown as inactive. |
+| send mode | Adaptive or fixed 120 Mb/s. A fixed setting without both required modules is shown as inactive. An unconfirmed CRUISE warning means the daemon or object did not report support for the current safeguards. |
 | live connections | connections on skyline_cc now |
 | DRIFT GUARD | see [Drift guard](#drift-guard); `tcp_wmem maximum`, see [Send buffer ceiling](#send-buffer-ceiling) |
 | KERNEL | the kernel release; every item on `required` must be ticked. `RACK reorder hook` under `optional` needs a patched kernel, and grey is normal |
@@ -338,7 +345,7 @@ From 0.5.0, a misspelt key or one in the wrong section fails `--validate-only`, 
 | coverage | the share of the host's TCP connections that run on skyline_cc |
 | volume | bytes sent and retransmitted by the connections listed, from the kernel's own counters |
 | the table | per connection: RTT, window in packets, the pacing rate skyline_cc set, the kernel's delivery-rate estimate, bytes sent and the retransmitted share of them |
-| PARAMETERS IN FORCE | the [coefficients](#coefficients) or [fixed rate](#fixed-rate) and caps, then the RTO bounds, DSCP marking and first-flight copies |
+| PARAMETERS IN FORCE | The [coefficients](#coefficients) or [fixed rate](#fixed-rate) and caps, then the RTO bounds, DSCP marking and first-flight copies. Configured gains retain extra decimal places when needed, so 0.999 remains distinct from 1.00. |
 | CONFIGURED MODULE TUNING | in fixed mode, all current parameter names and values from `status.module_tuning` |
 | window | the counters below run from the attach |
 | ack decisions | ACKs skyline_cc has acted on |

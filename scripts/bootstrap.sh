@@ -711,6 +711,8 @@ main() {
     ok "source tree at $SRC_DIR"
 
     # --- hand off -----------------------------------------------------------
+    # The installer and target daemon resolve retained BPF objects for both
+    # send modes. This downloader only forwards the selected mode.
     # install.sh owns every check that matters (distribution, kernel floor, BTF,
     # cgroup v2, verifier pass). Duplicating them here would mean two copies to
     # keep in sync, so this script deliberately checks none of them -- but for

@@ -14,8 +14,8 @@ At run time Skyline Speeder consists of a daemon, `skyline-speederd`, and a comm
   path `config/speeder.toml`; the service passes `/etc/skyline-speeder/speeder.toml`), `--validate-only` (read the
   configuration, probe capabilities, print the status JSON and exit; exits non-zero when a capability is missing),
   `--verify-bpf` (only together with `--validate-only`: additionally push the three objects through the kernel
-  verifier), `--staged-bpf-dir <path>` (only with `--verify-bpf`: verify the installer's new objects and,
-  when fixed pacing is configured, each BPF object the service will keep from a custom directory.
+  verifier), `--staged-bpf-dir <path>` (only with `--verify-bpf`: in either send mode, verify the
+  installer's new objects and each BPF object the service will keep from a custom directory.
   The installer prepares the destination directories first) and `--version`.
 - `ssctl` is a one-shot command client for `skyline-speederd`: each invocation opens one connection, sends one JSON
   request, reads one line of JSON response, and exits. All state is kept in the `skyline-speederd` process; `ssctl`
@@ -199,6 +199,7 @@ operations. The default readable report is one view of it, not all of it -- for 
 | `generation` | Configuration generation counter; the double-buffer switching mechanism is described in `docs/03-design.md` section 11 |
 | `modules` | The subset of M1-M4 modules currently enabled |
 | `fixed_120_mbps` | Configured fixed-rate switch, false when omitted by older daemons. Effective only while attached with both `adaptive-cwnd` and `pacing`. |
+| `cc_cruise_guards` | Whether the attached CC object advertises the current adaptive CRUISE safeguards. `false` means unconfirmed. Omitted while detached or by older daemons. This describes the object independently of which modules are active. |
 | `fallback_cc` | Name of the congestion control algorithm new connections use when skyline_cc is not enabled or has been removed |
 | `active_flows` | Number of connections currently using `skyline_cc` |
 | `tc_stats` | Packets, bytes and GSO packets the TC program has seen (`packets`/`bytes`/`gso_packets`; `gso_packets` counts skbs with `gso_segs > 1`, not segments). The TC program always fails open and never drops a packet |
@@ -360,7 +361,9 @@ The sections do not all behave the same way on a version check:
   match are skipped, and the counters are all 0.
   The first 32-bit word of `.rodata.abi` is the version. When `fixed_120_mbps` is configured, the loader
   also requires bit 6 in the second word, even if M2 or M4 is temporarily disabled. Older ABI 9 objects
-  with only the version word remain usable in adaptive mode.
+  with only the version word remain usable in adaptive mode. Bit 31 of the
+  second word advertises the current CRUISE safeguards. It is object
+  metadata only and never enters the configuration's `feature_mask`.
 - DSCP marking (`SKYLINE_RETRANSMIT_DSCP_ABI_VERSION`): on a version mismatch the marking logic is skipped
   (equivalent to the feature being off), and the `abi_mismatch` counter in `retransmit_dscp.stats` is
   incremented.
@@ -411,7 +414,9 @@ the file have no effect; when downgrading to 0.5.0 or newer, first remove the ke
 ### 6.1 Top-level fields
 
 **Adaptive CRUISE.** When M2 and M4 run together in adaptive mode, the
-configured gains are baseline values. The bounded pacing and window
+configured gains are baseline values. The daemon rounds them to thousandths
+before testing thresholds, so 0.9996 becomes a neutral 1.000 guardrail
+gain. `ssctl flows` retains the configured precision. The bounded pacing and window
 allowances in section 6 of `03-design.md` can temporarily raise them.
 At the defaults, pacing can reach 1.30 times estimated bandwidth on short
 queues and 0.975 under ordinary queue protection. A fresh CE mark,
@@ -419,6 +424,9 @@ severe queueing or TCP recovery suppresses the extra gain, including
 when the connection adopts a new configuration. With M2 enabled the
 lower of `max_cwnd_packets` and the kernel's window clamp takes precedence
 even over the initial window, the window floor and an undo after loss.
+These protections depend on the loaded CC object. If the object or
+daemon does not report support, `ssctl` warns instead of assuming that
+the new daemon also upgraded a custom object.
 
 **Optional fixed-rate mode.** The default is adaptive. When
 `fixed_120_mbps = true` and both `adaptive-cwnd` and `pacing` are enabled, each
@@ -442,7 +450,7 @@ available in adaptive mode. See section 6 of `03-design.md`.
 | `prr_pacing_enabled` | bool | Switch for the framework-level PRR reimplementation, independent of the four modules above -- in effect by default even when `enabled_modules` is empty (it corrects the problem that "bypassing the kernel's PRR leaves the baseline no longer like-for-like"; it is not an optional feature). With M2 on this path is never executed | Yes (`set-module-config`) |
 | `auto_pacing_enabled` | bool | The pacing rate cap used when M4 is off, equivalent to the kernel's default behaviour; an independent switch, with the same semantics as above | Yes (`set-module-config`) |
 | `fallback_cc` | string | Name of the congestion control algorithm new connections use when `skyline_cc` is not enabled or has been removed (written before every attach by enable, by `ssctl drain` and by the enable unit's ExecStop); must be an algorithm registered in the kernel, or a module `tcp_<name>` the kernel can load automatically, and must not be `skyline_cc` (drain writes it first and then unregisters skyline_cc; rejected from 0.5.2 on). The template value is `cubic`; `install.sh` substitutes the algorithm chosen by the boot-time sysctl configuration, in a configuration it creates and on every later run while the value is still its own choice -- a value set by hand is kept (see `DEPLOY.md` section 2.4) | No |
-| `max_pacing_mbps` | u64 | Hard cap on the pacing rate (Mbps); must not be 0 when the `pacing` module is enabled | Yes |
+| `max_pacing_mbps` | u64 | Hard cap on the pacing rate (Mbps). Must be positive with `pacing` enabled. A lower limit applies when the connection adopts the change, even without a usable rate sample | Yes |
 | `max_cwnd_packets` | u32 | Configured hard cap on cwnd (packets), minimum 4. With M2 on, a lower kernel window clamp takes priority | Yes |
 | `max_queue_delay_ms` | u32 | Fixed base value of the queue-delay guardrail (milliseconds) | Yes |
 | `max_queue_delay_ratio` | f64 | Guardrail increment as a ratio of the base RTT; the actual guardrail = `max(max_queue_delay_ms, base RTT × this ratio)`, so that the guardrail widens automatically on high-RTT paths instead of sticking at a fixed number of milliseconds; `0.0` = no widening, always equal to `max_queue_delay_ms`. Must be a non-negative finite number (`nan`/`inf` rejected from 0.5.2 on) | Yes |

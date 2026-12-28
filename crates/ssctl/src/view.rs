@@ -138,6 +138,20 @@ fn fixed_120_selected(status: &RuntimeStatus) -> bool {
         && status.modules.contains(&Module::Pacing)
 }
 
+// An upgrade can retain a custom CC object. Neither the daemon version
+// nor the fixed-rate feature bit identifies its adaptive algorithm.
+fn cruise_compatibility(page: &mut Page<'_>, status: &RuntimeStatus) {
+    if status.enabled
+        && status.modules.contains(&Module::AdaptiveCwnd)
+        && !fixed_120_selected(status)
+        && status.cc_cruise_guards != Some(true)
+    {
+        page.note(
+            "Current CRUISE safeguards unconfirmed. Check the loaded object in runtime.bpf_dir.",
+        );
+    }
+}
+
 /// A drain that has not finished: new connections are on fallback_cc by the
 /// operator's own command, and skyline_cc only serves the ones it had. Not
 /// the "switched back behind the daemon's back" a bare `!carrying` reads as.
@@ -313,6 +327,7 @@ pub fn status(theme: &Theme, response: &Response) -> String {
     } else if status.enabled && status.modules.contains(&Module::AdaptiveCwnd) {
         page.row(Mark::Info, "send mode", "adaptive");
     }
+    cruise_compatibility(&mut page, status);
     page.row(
         Mark::Info,
         "live connections",
@@ -947,6 +962,15 @@ fn flow_row(theme: &Theme, flow: &FlowRow, peer_width: usize) -> String {
     )
 }
 
+// Preserve familiar defaults (0.80) without displaying 0.999 as 1.00.
+fn configured_gain(value: f64) -> String {
+    if (value * 100.0).round() / 100.0 == value {
+        format!("{value:.2}")
+    } else {
+        value.to_string()
+    }
+}
+
 fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, fixed: bool) {
     let tuning: &ModuleTuningConfig = &status.module_tuning;
     if fixed {
@@ -977,7 +1001,8 @@ fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, f
             ),
         );
         page.note(
-            "No bandwidth estimation, loss compensation or automatic backoff on queue delay or CE.",
+            "The kernel window clamp can override the minimum. No bandwidth estimation, \
+             loss compensation or automatic backoff on queue delay or CE.",
         );
         return;
     }
@@ -993,9 +1018,9 @@ fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, f
         if m4 { Mark::Good } else { Mark::Off },
         "pacing rate",
         &format!(
-            "cruise base {:.2}x bw \u{00b7} startup {:.2}x bw \u{00b7} cap {} per flow",
-            tuning.cruise_pacing_gain,
-            tuning.startup_gain,
+            "cruise base {}x bw \u{00b7} startup {}x bw \u{00b7} cap {} per flow",
+            configured_gain(tuning.cruise_pacing_gain),
+            configured_gain(tuning.startup_gain),
             theme.bold(&format!("{} Mb/s", tuning.max_pacing_mbps))
         ),
     );
@@ -1003,29 +1028,35 @@ fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, f
         if m2 { Mark::Good } else { Mark::Off },
         "congestion window",
         &format!(
-            "{} \u{2026} {} packets \u{00b7} initial {} \u{00b7} cruise {:.2}x BDP",
+            "{} \u{2026} {} packets \u{00b7} initial {} \u{00b7} cruise {}x BDP",
             count(u64::from(tuning.min_cwnd_packets)),
             count(u64::from(tuning.max_cwnd_packets)),
             tuning.initial_cwnd_packets,
-            tuning.cruise_inflight_gain
+            configured_gain(tuning.cruise_inflight_gain)
         ),
     );
     if status.enabled && !m2 {
         page.note("M2 is off. The adaptive window, startup gain and queue guardrail are inactive.");
+    } else if m2 && status.cc_cruise_guards == Some(true) {
+        page.note("The kernel window clamp can override the configured minimum.");
     }
+    cruise_compatibility(page, status);
     page.row(
         if m2 { Mark::Good } else { Mark::Off },
         "queue guardrail",
         &format!(
-            "max({} ms, {:.2}x base RTT), configured gain {:.2}",
-            tuning.max_queue_delay_ms, tuning.max_queue_delay_ratio, tuning.guardrail_gain
+            "max({} ms, {}x base RTT), configured gain {}",
+            tuning.max_queue_delay_ms,
+            configured_gain(tuning.max_queue_delay_ratio),
+            configured_gain(tuning.guardrail_gain)
         ),
     );
-    if m2 && m4 {
+    if m2 && m4 && status.cc_cruise_guards == Some(true) {
         page.note(
             "Adaptive CRUISE can boost pacing on short queues and ease ordinary queue cuts. \
-             This requires a positive delay threshold, cruise pacing > 1 and 0 < guardrail gain < 1. \
-             CE, severe queueing and TCP recovery block the extra gain.",
+             This requires a positive delay threshold and, after rounding to thousandths, \
+             cruise pacing > 1 and 0 < guardrail gain < 1. CE, severe queueing and TCP \
+             recovery block the extra gain.",
         );
     }
     page.row(
@@ -1313,11 +1344,13 @@ fn decisions(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus) {
                 "Queue delay and ECN marks are counted across module changes. \
                  In fixed mode they do not reduce the target (events.jsonl: type 9).",
             );
-        } else if metrics.guardrail_hits > 0 {
+        } else if metrics.guardrail_hits > 0 && status.cc_cruise_guards == Some(true) {
             page.note(
                 "The applied gain can vary. A hit records excess queue delay or an ECN mark \
                  (events.jsonl: type 9).",
             );
+        } else if metrics.guardrail_hits > 0 {
+            page.note("A hit records excess queue delay or an ECN mark (events.jsonl: type 9).");
         }
         page.row(
             rate_mark(metrics.cwnd_cap_hits, metrics.ack_events, 0.05),
@@ -1661,6 +1694,7 @@ mod tests {
             generation: 4,
             modules: vec![Module::AdaptiveCwnd, Module::Pacing],
             fixed_120_mbps: false,
+            cc_cruise_guards: Some(true),
             fallback_cc: "bbr".to_owned(),
             active_flows: 14,
             tc_stats: Some(TcStats {
@@ -1854,6 +1888,28 @@ mod tests {
         assert!(report.contains(&format!("{}  bandwidth estimate", theme.mark(Mark::Good))));
         assert!(report.contains(&format!("{}  queue guardrail", theme.mark(Mark::Off))));
         assert!(!report.contains("Adaptive CRUISE"));
+    }
+
+    #[test]
+    fn adaptive_hints_follow_the_loaded_object_and_preserve_configured_precision() {
+        let theme = theme();
+        let mut state = healthy();
+        state.module_tuning.guardrail_gain = 0.999;
+        state.module_tuning.cruise_pacing_gain = 1.135;
+        for supported in [Some(true), Some(false), None] {
+            state.cc_cruise_guards = supported;
+            let response = reply(state.clone(), Some(sample_flows()));
+            let report = flows(&theme, &response);
+            assert!(report.contains("configured gain 0.999"), "{report}");
+            assert!(report.contains("1.135x bw"), "{report}");
+            let current = supported == Some(true);
+            assert_eq!(report.contains("Adaptive CRUISE"), current);
+            assert_eq!(report.contains("The applied gain can vary"), current);
+            assert_eq!(report.contains("kernel window clamp"), current);
+            for text in [status(&theme, &response), report] {
+                assert_eq!(text.contains("safeguards unconfirmed"), !current, "{text}");
+            }
+        }
     }
 
     #[test]

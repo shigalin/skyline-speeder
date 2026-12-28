@@ -27,6 +27,8 @@ fixed_120_mbps = false
 # what it ran: in a config it creates, and on every later run while the value
 # is still its own choice. A value set by hand is never rewritten.
 fallback_cc = "cubic"
+# With pacing enabled, a lower cap applies when a connection adopts the
+# change, even if that ACK cannot seed the new bandwidth estimate.
 max_pacing_mbps = 1200
 # With adaptive-cwnd, a lower kernel window clamp takes precedence, even
 # over the initial window, the minimum after an RTO and a window undo.
@@ -127,7 +129,9 @@ cruise_pacing_gain = 1.10
 # With the defaults, ordinary queueing in adaptive CRUISE can allow
 # pacing at 0.975 times estimated bandwidth and extra window room.
 # CE or delay above twice the threshold blocks this allowance, leaving
-# the 0.8 baseline. Both 0 and 1 cancel the boost without an active cut.
+# the 0.8 baseline. After rounding to thousandths, 0 and 1 are neutral.
+# For intermediate values the guarded pacing gain stays at or below
+# 0.999 before the pacing floor and caps.
 # A gain strictly between 0 and 1 also allows
 # a temporary cwnd ceiling if a queue persists and delivery drops sharply.
 # For moderate queueing the trial runs when the last sample supporting

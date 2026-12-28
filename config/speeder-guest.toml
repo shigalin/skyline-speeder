@@ -43,7 +43,8 @@ startup_gain = 3.0
 cruise_inflight_gain = 3.0
 cruise_pacing_gain = 1.10
 # Baseline gain. Ordinary queueing in adaptive CRUISE can allow 0.975
-# pacing at the defaults. CE and severe queueing block the allowance.
+# pacing at the defaults. A non-neutral cut keeps at least 0.001 of
+# reduction. CE and severe queueing block the allowance.
 guardrail_gain = 0.8
 
 [loss_classifier]

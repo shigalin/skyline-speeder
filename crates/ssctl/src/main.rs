@@ -178,7 +178,8 @@ enum Command {
         cruise_pacing_gain: f64,
         /// Baseline gain for cwnd and pacing during a queue or ECN guardrail
         /// round. Adaptive CRUISE can ease an ordinary queue cut. CE and
-        /// severe queueing block that allowance. Both 0 and 1 are neutral.
+        /// severe queueing block that allowance. After rounding to thousandths,
+        /// 0 and 1 are neutral. Otherwise the guarded pacing gain is at most 0.999.
         #[arg(long, default_value_t = 0.8, value_parser = finite)]
         guardrail_gain: f64,
         /// Ceiling on the measured per-flow loss rate to compensate for when
@@ -551,6 +552,7 @@ mod tests {
             generation: 2,
             modules: shipped.enabled_modules.clone(),
             fixed_120_mbps: false,
+            cc_cruise_guards: Some(true),
             fallback_cc: shipped.fallback_cc.clone(),
             active_flows: 0,
             tc_stats: None,
@@ -615,6 +617,7 @@ mod tests {
         let fields = wire["status"].as_object_mut().expect("status object");
         assert!(fields.remove("version").is_some());
         assert!(fields.remove("fixed_120_mbps").is_some());
+        assert!(fields.remove("cc_cruise_guards").is_some());
         assert!(fields.remove("guard").is_some());
         assert!(fields.remove("uptime_s").is_some());
         assert!(fields.remove("attached_s").is_some());
@@ -638,6 +641,7 @@ mod tests {
         let decoded = decoded.status.expect("status");
         assert_eq!(decoded.version, "");
         assert!(!decoded.fixed_120_mbps);
+        assert_eq!(decoded.cc_cruise_guards, None);
         assert_eq!(decoded.guard, GuardStatus::default());
         assert_eq!(decoded.uptime_s, 0);
         assert_eq!(decoded.attached_s, None);

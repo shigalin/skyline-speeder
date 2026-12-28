@@ -255,11 +255,21 @@ mode change backs up the existing configuration before replacing it.
 The bootstrap script forwards both flags. Use `--source` from a supporting
 checkout if the published artifact predates them. Verify the mode with
 `ssctl status` and check the pacing target and caps with `ssctl flows`.
-With fixed mode configured, the installer checks each object in a custom
-`runtime.bpf_dir`. Directory bind mounts and symlinks to the corresponding
-installed files use the staged objects. Independent copies, hard links and
-individually mounted files need separate updates, since an older ABI 9 object
-can lack fixed pacing support. Relative paths resolve from the service's working directory (`/`).
+With a target daemon that supports these checks, in both modes the installer
+verifies the new objects and each object the
+service will retain in a custom `runtime.bpf_dir` before replacing files.
+Directory bind mounts and symlinks to the corresponding installation entries
+use the staged objects. Independent copies, hard links and individually
+mounted files need separate updates. Relative paths resolve from the
+service's working directory (`/`). A missing object, a kernel load failure
+or an incompatible CC ABI stops the upgrade. Repair the custom directory
+before retrying. When targeting an older daemon such as v0.6.2, check any
+retained objects separately. Older verifiers may check only the staged set.
+
+An older ABI 9 object may load in adaptive mode without the current CRUISE
+safeguards. Check `cc_cruise_guards` in `ssctl status --json` after attach.
+Only `true` confirms that the loaded object advertises them. Fixed mode
+separately requires an object that advertises fixed pacing support.
 
 Before verification, an install creates missing `bpf` and `infra` directories
 under `/opt/skyline-speeder` so the kernel can resolve aliases on reinstall.
@@ -1040,6 +1050,11 @@ It validates the converted configuration with the older daemon before replacing 
 an installer that predates this conversion, adjust both counts yourself before downgrading. Pre-ABI 9 daemons
 require `bw_window_rtts` in 1–10. Daemons 0.4.x and earlier ignore unknown keys. Versions from 0.5.0 reject
 them, so first remove the keys the error lists.
+
+Before returning to a build that predates fixed pacing, back up the file and
+remove the top-level `fixed_120_mbps` key if present. Even `false` is unknown
+to v0.6.2. `--no-fixed-120` writes `false` on supporting builds and does not
+remove the key. Restore compatible custom BPF objects as well.
 
 ---
 

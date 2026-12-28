@@ -183,6 +183,9 @@ With adaptive cwnd and pacing, short queues can allow a 1.30 pacing gain at the 
 Ordinary queueing can allow 0.975 instead of the configured 0.80. A guardrail hit counts a
 signal even when the gain varies. CE, severe queueing and TCP recovery block extra gain,
 including during a settings change. The kernel window clamp can override the configured floor.
+If `ssctl` reports unconfirmed CRUISE safeguards, check the object in `runtime.bpf_dir`.
+An upgrade can retain an older compatible object. While attached, `cc_cruise_guards: true`
+in the status JSON confirms the object advertises these safeguards.
 
 ### Four ready-made presets (copy and use)
 
@@ -327,11 +330,11 @@ sudo systemctl restart skyline-speederd.service    # the attach unit restarts al
 |---|---|---|
 | `--bw-window-rtts` | **1 – 20** | Default 12. The guardrail can cut stale peaks early or hold the estimate if the previous clamp limited delivery. At 1, any drop in measured delivery below the previous estimate restores full loss compensation in CRUISE |
 | `--loss-inflation-max-ratio` | **0 – 0.5** | Default 0.10; 0.5 is the cap hard-coded on the BPF side (500‰) |
-| `--guardrail-gain` | 0 – 1.0 | 0 and 1 both cancel the boost. Values in between reduce pacing and allow a temporary window limit if queueing persists and delivery falls sharply |
+| `--guardrail-gain` | 0 – 1.0 | The daemon rounds gains to thousandths. Rounded gains of 0.000 and 1.000 cancel the boost. Intermediate values keep the ordinary guarded pacing gain at or below 0.999 before the pacing floor and caps. Persistent queueing with falling delivery can also limit the window |
 | `--startup-growth-ratio` | 0 – 1.0 | |
 | `--startup-gain` / `--cruise-*-gain` | **1.0 – 1000** | The larger it is, the more easily a queue builds. The cap was added in 0.5.2: beyond it, the kernel side's 32-bit multiplication of the gain by the loss compensation wraps around to a very small value |
 | `--max-cwnd-packets` | ≥ 4 | |
-| `--min-cwnd-packets` | **4 – `--max-cwnd-packets`** | Below 4 is rejected (the BPF side never lets the window go below 4 anyway) |
+| `--min-cwnd-packets` | **4 – `--max-cwnd-packets`** | The configured floor must be at least 4. A lower kernel window clamp still takes priority, including after a timeout |
 | `--initial-cwnd-packets` | **0 – `--max-cwnd-packets`** | 0 = use the kernel's own initial window (from 0.5.2 it cannot exceed the cap) |
 | `--min-rtt-window-s` | **1 – 4294** | 0 would make the base RTT always equal the current RTT, so the guardrail never sees any queueing (rejected from 0.5.2) |
 

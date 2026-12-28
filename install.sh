@@ -4173,8 +4173,9 @@ done
 for dir in /opt/skyline-speeder/{bpf,infra}; do
     [ -d "$dir" ] || install -d "$dir" || die "cannot prepare $dir"
 done
-# Let the daemon read the actual TOML and check any custom directory that
-# will survive the install. Older releases only understand a single path.
+# In either send mode the service may keep some or all of its custom
+# objects. Let the new daemon resolve and verify them before replacing files.
+# Older releases only understand a single path.
 if "$STAGED_DAEMON" --help 2>/dev/null | grep -F -- '--staged-bpf-dir' >/dev/null; then
     if [ -n "$FIXED_120" ]; then
         if [ "$VERIFY_FROM" = "$CFG" ]; then VERIFY_FROM=$WORK/original.toml; fi
@@ -4864,8 +4865,11 @@ if [ "$(status_value fixed_120_mbps)" = true ]; then
     printf '   Fixed 120 Mb/s configured. Requires adaptive-cwnd and pacing. Check with %sssctl status.\n' "$SUDO" >&3
     printf '   Use --no-fixed-120 on install or upgrade to restore adaptive mode.\n' >&3
 else
-    knob --cruise-pacing-gain cruise_pacing_gain "steady rate = this x estimated bandwidth"
-    knob --guardrail-gain guardrail_gain "on real congestion, slow to this share"
+    if [ "$(status_value cc_cruise_guards)" = false ]; then
+        printf '   Current CRUISE safeguards unconfirmed. Check the loaded object in runtime.bpf_dir.\n' >&3
+    fi
+    knob --cruise-pacing-gain cruise_pacing_gain "baseline multiple of estimated bandwidth"
+    knob --guardrail-gain guardrail_gain "baseline gain for queue or ECN protection"
     knob --loss-inflation-max-ratio loss_inflation_max_ratio "loss made up for, at most (0.10 ~ +11%)"
     knob --max-queue-delay-ms max_queue_delay_ms "queueing delay treated as congestion"
 fi

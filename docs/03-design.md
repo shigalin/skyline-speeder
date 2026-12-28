@@ -360,7 +360,8 @@ threshold or a fresh ECN CE mark appears. The baseline gain then becomes `guardr
 allowance or hard limits, pacing uses measured bandwidth × `guardrail_gain`, dropping the loss compensation
 factor. The window retains that compensation. Its baseline target is `BDP × guardrail_gain × remaining M3 factor`
 (section 7). Since BDP uses base RTT, this window can limit delivery below the pacing rate when RTT rises.
-A `guardrail_gain` in `(0.0, 1.0)` requests an active slowdown. Both `0.0` and `1.0` select a neutral
+The daemon rounds gains to thousandths. A rounded `guardrail_gain` in `(0.0, 1.0)` requests
+an active slowdown. Both `0.0` and `1.0` select a neutral
 gain of 1.0. The first round with neither signal restores the pacing gain and clears the drain ceiling.
 If the base RTT rose during a slowdown, the separate window growth limits below can still apply.
 
@@ -374,8 +375,9 @@ two measured delivery peaks without changing the bandwidth filter.
   configured excess over one, up to 0.20 extra. The default 1.10 can
   reach 1.30. The higher of this and the loss-adjusted gain applies.
 - Under an ordinary clamp with smoothed loss below 3%, a peak reaching
-  75% of the estimate permits retaining just one eighth of the configured
-  reduction (0.975 at the defaults). For two lower peaks, require the
+  75% of the estimate permits retaining one eighth of the configured
+  reduction, rounded down in thousandths with a minimum reduction of
+  0.001 (gain 0.975 at the defaults). For two lower peaks, require the
   smaller to reach 75% of the larger and 30% of the estimate. Use up to
   125% of the smaller peak, capped by that same ordinary allowance.
 - Use the allowance for both pacing and the window under the clamp. Size
@@ -516,7 +518,8 @@ connection the window has no better sample, so the max filter takes it as is (as
 held only such samples for `bw_window_rtts` consecutive rounds), and M4 multiplies it by the gain and paces at that --
 two packets let out every second or two, and each round can measure only what that pace lets out, so the estimate
 cannot recover by itself and a response of a few tens of KB drags on for over ten seconds. With such samples dropped,
-the filter either stays empty (M2 runs slow start, M4 leaves pacing alone) or keeps the last real estimate.
+the filter either stays empty (M2 runs slow start, M4 keeps the rate subject to the handoff limits
+in section 11) or keeps the last real estimate.
 ACK-driven samples in the Recovery/Loss states are accepted as usual; like other samples, they cover only about one
 RTT.
 
@@ -740,6 +743,15 @@ the sender checks for marks since the previous guardrail decision. M2 processes 
 mark on that ACK under the new settings, once, even though the reset starts a fresh delivery
 round. With M2 disabled, the sender keeps the CE counter current so re-enabling M2 cannot
 replay old marks. Fixed-rate mode still records signals without changing its target.
+
+When a new configuration is adopted with M4 enabled in adaptive mode, the sender limits the old socket rate to the
+new pacing and socket caps immediately. When M2 also sees pending CE and the old estimate is
+available, it also bounds the carried rate using that estimate, the new guardrail gain and
+the pacing floor. This prevents an old boost from persisting through application-limited or
+retransmission samples. The bandwidth filter still starts empty. A usable sample on the
+switching ACK sets the normal rate under the new configuration. Reading the same configuration
+again at `init` does not trigger a handoff. Releasing fixed pacing
+follows the separate transition rules above.
 
 After that every ACK reads only its own copy, so however fast the daemon sends configurations (an `enable` and a
 `set-module-config` back to back in a script) and however long a connection has been idle, everything read within a

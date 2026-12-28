@@ -1497,6 +1497,10 @@ pub struct RuntimeStatus {
     /// Configured mode. It only acts when adaptive-cwnd and pacing are active.
     #[serde(default)]
     pub fixed_120_mbps: bool,
+    /// Whether the attached CC object advertises guarded adaptive CRUISE.
+    /// Unknown while detached or when reading a reply from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cc_cruise_guards: Option<bool>,
     pub fallback_cc: String,
     pub active_flows: u64,
     pub tc_stats: Option<TcStats>,

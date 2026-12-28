@@ -58,10 +58,12 @@ char LICENSE[] SEC("license") = "GPL";
  * (load_cc_object() in crates/skyline-speederd/src/main.rs). Without that a
  * mismatched pair loads, and skyline_adopt_config() takes no configuration.
  */
-/* Keep the version first for older loaders. The optional second word
- * advertises features that older objects with the same layout lack. */
+/* Keep the version first for older loaders. Bit 31 of the second word
+ * advertises guarded adaptive CRUISE to the loader only. It is never
+ * part of a connection's configurable feature_mask. */
+#define SKYLINE_CC_CRUISE_GUARDS (1U << 31)
 const volatile __u32 skyline_abi_version[] SEC(".rodata.abi") = {
-    SKYLINE_ABI_VERSION, SKYLINE_FEATURE_FIXED_120_MBPS,
+    SKYLINE_ABI_VERSION, SKYLINE_FEATURE_FIXED_120_MBPS | SKYLINE_CC_CRUISE_GUARDS,
 };
 
 extern __u32 tcp_slow_start(struct tcp_sock *tp, __u32 acked) __ksym;
@@ -150,34 +152,9 @@ static __always_inline bool skyline_fixed_mode(const struct skyline_config *conf
     return (config->feature_mask & required) == required;
 }
 
-/* The handshake ACK and init can adopt different configurations. Release
- * a fixed rate even if M4 never gets another sample. An unrelated change
- * must leave a lower measured rate alone. */
 static __always_inline bool skyline_switch_pacing(struct sock *sk,
-                                                 const struct skyline_config *old,
-                                                 const struct skyline_config *next)
-{
-    if (!(old->feature_mask & SKYLINE_FEATURE_FIXED_120_MBPS))
-        return false;
-
-    bool was_fixed = skyline_fixed_mode(old);
-    bool was_pacing = old->feature_mask & SKYLINE_FEATURE_PACING;
-    bool pacing = next->feature_mask & SKYLINE_FEATURE_PACING;
-    bool cap_changed = pacing && (!was_pacing || next->max_pacing_bps != old->max_pacing_bps);
-    __u64 cap;
-
-    if ((!was_fixed && !cap_changed) || skyline_fixed_mode(next))
-        return false;
-    cap = sk->sk_max_pacing_rate;
-    if (pacing)
-        cap = min_t(__u64, cap, next->max_pacing_bps / 8);
-    if (was_fixed || sk->sk_pacing_rate > cap ||
-        (was_pacing && sk->sk_pacing_rate == old->max_pacing_bps / 8)) {
-        sk->sk_pacing_rate = cap;
-        return true;
-    }
-    return false;
-}
+                                                  struct skyline_flow_state *flow,
+                                                  const struct skyline_config *next);
 
 /* Copies the configuration skyline-speederd published last into
  * flow->config, or leaves flow->config as it was and returns false.
@@ -218,7 +195,8 @@ static __always_inline bool skyline_adopt_config(struct sock *sk, struct skyline
     if (*(volatile __u32 *)seq_ptr != seq || copy.abi_version != SKYLINE_ABI_VERSION)
         return false;
 
-    *paced = skyline_switch_pacing(sk, &flow->config, &copy);
+    /* init can read the same slot already adopted by the handshake ACK. */
+    *paced = flow->config_seq != seq && skyline_switch_pacing(sk, flow, &copy);
     __builtin_memcpy(&flow->config, &copy, sizeof(copy));
     flow->config_seq = seq;
     return true;
@@ -1200,6 +1178,49 @@ static __always_inline __u64 skyline_pacing_floor_bps(struct tcp_sock *tp,
     return (__u64)packets * max_t(__u32, tp->mss_cache, 1U) * 8ULL * USEC_PER_SEC / rtt_us;
 }
 
+/* A successful handoff clears the rate filter, and the switching ACK may
+ * be app-limited or a retransmission. Bound the rate already on the socket
+ * before losing the old estimate. A fresh sample can replace it as usual. */
+static __always_inline bool skyline_switch_pacing(struct sock *sk,
+                                                  struct skyline_flow_state *flow,
+                                                  const struct skyline_config *next)
+{
+    const struct skyline_config *old = &flow->config;
+    bool was_fixed = skyline_fixed_mode(old);
+    bool pacing = next->feature_mask & SKYLINE_FEATURE_PACING;
+    __u64 cap = sk->sk_max_pacing_rate;
+
+    if (!skyline_has_config(flow) || skyline_fixed_mode(next) || (!was_fixed && !pacing))
+        return false;
+    if (pacing) {
+        struct tcp_sock *tp = skyline_tcp_sk(sk);
+
+        /* M4 can be enabled before the first usable sample. Request TCP
+         * pacing on that ACK without taking over from an active fq. */
+        if (sk->sk_pacing_status == SK_PACING_NONE)
+            sk->sk_pacing_status = SK_PACING_NEEDED;
+        cap = min_t(__u64, cap, next->max_pacing_bps / 8);
+        if ((next->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) && flow->bw_bps &&
+            tp->delivered_ce != flow->last_delivered_ce) {
+            __u64 guarded = flow->bw_bps * skyline_guardrail_gain(next) / 1000U;
+            __u64 floor = skyline_pacing_floor_bps(tp, flow, next);
+
+            cap = min_t(__u64, cap, max_t(__u64, guarded, floor) / 8);
+        }
+    }
+    /* Preserve the fixed-mode release across both handshake/init and
+     * round boundaries. Ordinary adaptive updates only lower a rate. */
+    if (was_fixed || sk->sk_pacing_rate > cap ||
+        ((old->feature_mask & SKYLINE_FEATURE_FIXED_120_MBPS) &&
+         (old->feature_mask & SKYLINE_FEATURE_PACING) &&
+         next->max_pacing_bps != old->max_pacing_bps &&
+         sk->sk_pacing_rate == old->max_pacing_bps / 8)) {
+        sk->sk_pacing_rate = cap;
+        return true;
+    }
+    return false;
+}
+
 /* The socket clamp can be lower than even the configured window floor. */
 static __always_inline __u32 skyline_window_cap(struct tcp_sock *tp,
                                                const struct skyline_config *config)
@@ -1268,7 +1289,8 @@ static __always_inline __u32 skyline_send_allowance(struct tcp_sock *tp,
         gain = cruise + min_t(__u32, 200U, (cruise - 1000U) * 2);
     if (flow->queue_clamped && flow->loss_rate_ppm < 30000U) {
         __u64 low = min_t(__u64, flow->bw_samples[0], flow->bw_samples[1]);
-        __u32 limit = 1000U - (1000U - guard) / 8;
+        /* Keep at least one permille of a non-neutral cut. */
+        __u32 limit = 1000U - max_t(__u32, 1U, (1000U - guard) / 8);
 
         if (peak >= flow->bw_bps * 3 / 4) {
             gain = limit;
