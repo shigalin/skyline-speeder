@@ -230,7 +230,11 @@ struct skyline_flow_state {
      */
     __u32 plateau_rounds;
     __u32 prior_cwnd;
-    __u32 w_max;
+    union {
+        __u32 w_max;
+        /* M2 on: old base RTT for the same interval as handoff_bw_bps. */
+        __u32 handoff_rtt_us;
+    };
     __u32 last_delivered_ce;
     __u32 last_loss_delivered;
     __u64 min_rtt_us;
@@ -264,7 +268,12 @@ struct skyline_flow_state {
      * cumulative CE counter is sampled. Uses the ABI 9 alignment gap. */
     __u32 ce_round;
     __u64 next_round_delivered;
-    __u64 epoch_start_ns;
+    union {
+        __u64 epoch_start_ns;
+        /* M2 on: a ceiling reference while the new generation has no
+         * bandwidth sample. Never enters the bandwidth filter or BDP. */
+        __u64 handoff_bw_bps;
+    };
     /* PRR (RFC 6937) accounting, mirroring the kernel's own
      * tp->prr_delivered (net/ipv4/tcp_input.c's tcp_cwnd_reduction()) --
      * cong_control makes the kernel skip that function, the only place it
@@ -276,7 +285,12 @@ struct skyline_flow_state {
      * TCP_CA_Recovery/TCP_CA_CWR entry (a new epoch) and by
      * skyline_reset_generation(). See skyline_apply_prr().
      */
-    __u32 prr_delivered;
+    union {
+        __u32 prr_delivered;
+        /* M2 on: an intervening generation's RTT for queue detection
+         * only. The pacing floor still uses handoff_rtt_us. */
+        __u32 handoff_queue_rtt_us;
+    };
     /* Real CUBIC's "TCP-friendly region" Reno estimate (net/ipv4/tcp_cubic.c's
      * bictcp_update():219,237-238,299-316) -- mirrors ca->tcp_cwnd/ca->ack_cnt.
      * Reset to the pre-cut cwnd / 0 whenever skyline_grow_cwnd() (M2 off) starts a

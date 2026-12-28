@@ -744,14 +744,23 @@ mark on that ACK under the new settings, once, even though the reset starts a fr
 round. With M2 disabled, the sender keeps the CE counter current so re-enabling M2 cannot
 replay old marks. Fixed-rate mode still records signals without changing its target.
 
-When a new configuration is adopted with M4 enabled in adaptive mode, the sender limits the old socket rate to the
-new pacing and socket caps immediately. When M2 also sees pending CE and the old estimate is
-available, it also bounds the carried rate using that estimate, the new guardrail gain and
-the pacing floor. This prevents an old boost from persisting through application-limited or
-retransmission samples. The bandwidth filter still starts empty. A usable sample on the
-switching ACK sets the normal rate under the new configuration. Reading the same configuration
-again at `init` does not trigger a handoff. Releasing fixed pacing
-follows the separate transition rules above.
+When a connection adopts new settings with M4 enabled in adaptive mode, the new pacing and
+socket caps apply immediately. The old CRUISE allowance expires at the switch, even when
+disabling M2. The carried rate retains at most the ordinary gain with loss compensation
+or, under a clamp, the guardrail gain, subject to the pacing floor and caps.
+
+Until the first usable delivery sample, M2 keeps the previous bandwidth and base RTT solely
+to limit the carried rate. CE on the switching ACK or a later ACK can lower that rate.
+So can severe queueing against the original or current RTT baseline. Across further updates
+with adaptive M2 and M4 active, the sender also keeps the lowest usable intervening RTT
+baseline for queue detection. Each baseline uses the new threshold settings. The pacing
+floor still uses the RTT paired with the original estimate. Repeated marks apply the gain
+to that same estimate, so the reductions do not compound.
+This temporary state shares storage with M2-off CUBIC and PRR fields. It never enters
+the new bandwidth filter or the BDP calculation. A usable sample, even on the switching ACK,
+ends this interval and sets the normal rate under the new configuration. Reading the same
+configuration again at `init` does not trigger a handoff. Releasing fixed pacing follows the
+separate transition rules above.
 
 After that every ACK reads only its own copy, so however fast the daemon sends configurations (an `enable` and a
 `set-module-config` back to back in a script) and however long a connection has been idle, everything read within a

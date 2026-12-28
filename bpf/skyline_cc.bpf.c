@@ -361,7 +361,16 @@ static __always_inline void skyline_reset_generation(struct skyline_flow_state *
     flow->mode = SKYLINE_MODE_STARTUP;
     flow->plateau_rounds = 0;
     flow->prior_cwnd = tp->snd_cwnd;
-    flow->w_max = tp->snd_cwnd;
+    if (!(flow->config.feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND)) {
+        flow->w_max = tp->snd_cwnd;
+        flow->epoch_start_ns = bpf_ktime_get_ns();
+        flow->prr_delivered = 0;
+    } else if (!switching || !(flow->config.feature_mask & SKYLINE_FEATURE_PACING) ||
+               skyline_fixed_mode(&flow->config)) {
+        flow->handoff_bw_bps = 0;
+        flow->handoff_rtt_us = 0;
+        flow->handoff_queue_rtt_us = 0;
+    }
     /* A live handoff already reached a round boundary. If CE is pending,
      * let skyline_update_model() consume that boundary and the mark
      * together on this ACK, before either counter is rebased. */
@@ -382,14 +391,12 @@ static __always_inline void skyline_reset_generation(struct skyline_flow_state *
 #pragma unroll
     for (int index = 0; index < SKYLINE_BW_SAMPLES; index++)
         flow->bw_samples[index] = 0;
-    flow->epoch_start_ns = bpf_ktime_get_ns();
-    /* w_max == cwnd at this point (both just set above), so the correct
+    /* With M2 off, w_max == cwnd (both set above), so the correct
      * frozen K for this instant is 0 (see skyline_cubic_target()'s doc
      * comment) -- keeps epoch_k_ms consistent with the reset w_max instead
      * of carrying over a stale value from before this reset.
      */
     flow->epoch_k_ms = 0;
-    flow->prr_delivered = 0;
     flow->tcp_cwnd = tp->snd_cwnd;
     flow->ack_cnt = 0;
     flow->recovery_active = 0;
@@ -437,15 +444,21 @@ static __always_inline __u64 skyline_base_rtt_us(struct skyline_flow_state *flow
  * cruise_pacing_gain can be tuned more aggressively on high-RTT paths
  * without the guardrail tripping purely from the RTT being larger.
  */
-static __always_inline __u64 skyline_max_queue_delay_us(struct skyline_flow_state *flow,
-                                                     const struct skyline_config *config)
+static __always_inline __u64 skyline_delay_threshold_us(__u64 base,
+                                                       const struct skyline_config *config)
 {
     __u64 relative;
 
     if (!config->max_queue_delay_permille)
         return config->max_queue_delay_us;
-    relative = skyline_base_rtt_us(flow) * config->max_queue_delay_permille / 1000U;
+    relative = base * config->max_queue_delay_permille / 1000U;
     return max_t(__u64, config->max_queue_delay_us, relative);
+}
+
+static __always_inline __u64 skyline_max_queue_delay_us(struct skyline_flow_state *flow,
+                                                       const struct skyline_config *config)
+{
+    return skyline_delay_threshold_us(skyline_base_rtt_us(flow), config);
 }
 
 static __always_inline __u64 skyline_queue_delay_us(struct tcp_sock *tp,
@@ -1163,19 +1176,37 @@ static __always_inline void skyline_apply_auto_pacing_rate(struct sock *sk, stru
  * controller targets it only binds when the estimate is broken.
  */
 static __always_inline __u64 skyline_pacing_floor_bps(struct tcp_sock *tp,
-                                                  struct skyline_flow_state *flow,
-                                                  const struct skyline_config *config)
+                                                      struct skyline_flow_state *flow,
+                                                      const struct skyline_config *config)
 {
     __u64 rtt_us = skyline_base_rtt_us(flow);
     __u32 packets = (config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND)
                         ? skyline_min_cwnd(config)
                         : SKYLINE_MIN_CWND;
 
+    /* Pair the carried bandwidth with its own RTT. The new filter may
+     * have seen only a single, unusually short timing sample. */
+    if (!flow->bw_bps && (config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) &&
+        flow->handoff_rtt_us)
+        rtt_us = flow->handoff_rtt_us;
     if (!rtt_us)
         rtt_us = tp->srtt_us >> 3;
     if (!rtt_us)
         return 0;
     return (__u64)packets * max_t(__u32, tp->mss_cache, 1U) * 8ULL * USEC_PER_SEC / rtt_us;
+}
+
+/* The old estimate can only bound a carried rate. Apply the new window
+ * floor before converting the bound from bits/s to socket bytes/s. */
+static __always_inline __u64 skyline_handoff_limit(struct tcp_sock *tp,
+                                                 struct skyline_flow_state *flow,
+                                                 const struct skyline_config *config,
+                                                 __u64 reference_bps, __u32 gain)
+{
+    __u64 rate = reference_bps * gain / 1000U;
+    __u64 floor = skyline_pacing_floor_bps(tp, flow, config);
+
+    return max_t(__u64, rate, floor) / 8;
 }
 
 /* A successful handoff clears the rate filter, and the switching ACK may
@@ -1194,18 +1225,45 @@ static __always_inline bool skyline_switch_pacing(struct sock *sk,
         return false;
     if (pacing) {
         struct tcp_sock *tp = skyline_tcp_sk(sk);
+        bool adaptive = next->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND;
+        bool ce = adaptive && tp->delivered_ce != flow->last_delivered_ce;
+        bool cruise = flow->mode == SKYLINE_MODE_CRUISE &&
+                      (old->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) &&
+                      (old->feature_mask & SKYLINE_FEATURE_PACING);
 
         /* M4 can be enabled before the first usable sample. Request TCP
          * pacing on that ACK without taking over from an active fq. */
         if (sk->sk_pacing_status == SK_PACING_NONE)
             sk->sk_pacing_status = SK_PACING_NEEDED;
         cap = min_t(__u64, cap, next->max_pacing_bps / 8);
-        if ((next->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) && flow->bw_bps &&
-            tp->delivered_ce != flow->last_delivered_ce) {
-            __u64 guarded = flow->bw_bps * skyline_guardrail_gain(next) / 1000U;
-            __u64 floor = skyline_pacing_floor_bps(tp, flow, next);
+        /* Keep the reference across repeated updates. On entry from
+         * CUBIC these slots must be initialized even without a sample. */
+        if (adaptive && (flow->bw_bps || !(old->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND))) {
+            flow->handoff_bw_bps = flow->bw_bps;
+            flow->handoff_rtt_us = skyline_base_rtt_us(flow);
+            flow->handoff_queue_rtt_us = 0;
+        } else if (adaptive && flow->handoff_bw_bps) {
+            /* App-limited ACKs can establish a shorter path before the
+             * next update resets both minima. Keep the lowest usable
+             * interim baseline without changing the pacing floor. */
+            __u64 base = skyline_base_rtt_us(flow);
+            __u32 saved = flow->handoff_queue_rtt_us;
+            bool usable = skyline_delay_threshold_us(base, next) != 0;
+            bool saved_usable = skyline_delay_threshold_us(saved, next) != 0;
 
-            cap = min_t(__u64, cap, max_t(__u64, guarded, floor) / 8);
+            /* If queue detection is temporarily disabled, still retain
+             * the lower RTT for a later update that re-enables it. */
+            if (base && (!saved || (usable == saved_usable ? base < saved : usable)))
+                flow->handoff_queue_rtt_us = base;
+        }
+        /* The old CRUISE allowance expires even if M2 is being disabled.
+         * Keep the ordinary loss compensation when there is no clamp. */
+        if (flow->bw_bps && (ce || cruise)) {
+            __u32 gain = skyline_guardrail_gain(adaptive ? next : old);
+
+            if (!ce && !flow->queue_clamped)
+                gain = old->cruise_pacing_permille * skyline_loss_inflation_permille(flow, old) / 1000U;
+            cap = min_t(__u64, cap, skyline_handoff_limit(tp, flow, next, flow->bw_bps, gain));
         }
     }
     /* Preserve the fixed-mode release across both handshake/init and
@@ -1305,6 +1363,39 @@ static __always_inline __u32 skyline_send_allowance(struct tcp_sock *tp,
     return gain;
 }
 
+/* Test each baseline separately: a ratio-only threshold can round to
+ * zero for one path while remaining active for the other. */
+static __always_inline bool skyline_severe_delay(__u64 srtt, __u64 base,
+                                                const struct skyline_config *config)
+{
+    __u64 threshold = skyline_delay_threshold_us(base, config);
+
+    return base && threshold && srtt > base + 2 * threshold;
+}
+
+/* A mark can arrive after the switch, and a new RTT minimum can hide
+ * an existing queue. Bound the carried rate without seeding either filter. */
+static __always_inline bool skyline_guard_handoff(struct sock *sk, struct tcp_sock *tp,
+                                                 struct skyline_flow_state *flow,
+                                                 const struct skyline_config *config)
+{
+    __u64 srtt = tp->srtt_us >> 3;
+    __u64 rate;
+
+    if (!flow->ce_round && tp->delivered_ce == flow->last_delivered_ce &&
+        !skyline_severe_delay(srtt, flow->handoff_rtt_us, config) &&
+        !skyline_severe_delay(srtt, flow->handoff_queue_rtt_us, config) &&
+        !skyline_severe_delay(srtt, skyline_base_rtt_us(flow), config))
+        return false;
+    rate = skyline_handoff_limit(tp, flow, config, flow->handoff_bw_bps, skyline_guardrail_gain(config));
+    rate = min_t(__u64, rate, config->max_pacing_bps / 8);
+    rate = min_t(__u64, rate, sk->sk_max_pacing_rate);
+    if (sk->sk_pacing_rate <= rate)
+        return false;
+    sk->sk_pacing_rate = rate;
+    return true;
+}
+
 static __always_inline void skyline_apply_pacing(struct sock *sk,
                                              struct tcp_sock *tp,
                                              struct skyline_flow_state *flow,
@@ -1332,8 +1423,17 @@ static __always_inline void skyline_apply_pacing(struct sock *sk,
         }
         return;
     }
-    if (!flow->bw_bps)
+    if (!flow->bw_bps) {
+        if ((config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) && flow->handoff_bw_bps &&
+            skyline_guard_handoff(sk, tp, flow, config))
+            *paced = true;
         return;
+    }
+    if ((config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) && flow->handoff_bw_bps) {
+        flow->handoff_bw_bps = 0;
+        flow->handoff_rtt_us = 0;
+        flow->handoff_queue_rtt_us = 0;
+    }
     sk->sk_pacing_status = SK_PACING_NEEDED;
     if ((config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) &&
         flow->mode == SKYLINE_MODE_STARTUP)
@@ -1834,8 +1934,6 @@ __u32 BPF_PROG(skyline_ssthresh, struct sock *sk)
     if (!flow || !skyline_has_config(flow))
         return max_t(__u32, tp->snd_cwnd * SKYLINE_CUBIC_BETA_PERMILLE / 1000U, 2U);
     flow->prior_cwnd = tp->snd_cwnd;
-    flow->w_max = tp->snd_cwnd;
-    flow->epoch_start_ns = 0;
     /* M2 on means "never reduce because of loss" -- the queue-delay/ECN
      * guardrail (flow->queue_clamped) is the only thing still allowed to
      * restrain the flow, and it acts through
@@ -1844,6 +1942,8 @@ __u32 BPF_PROG(skyline_ssthresh, struct sock *sk)
      */
     if (flow->config.feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND)
         return max_t(__u32, tp->snd_cwnd, 2U);
+    flow->w_max = tp->snd_cwnd;
+    flow->epoch_start_ns = 0;
     return max_t(__u32, tp->snd_cwnd * SKYLINE_CUBIC_BETA_PERMILLE / 1000U, 2U);
 }
 
@@ -1892,7 +1992,8 @@ void BPF_PROG(skyline_set_state, struct sock *sk, __u8 new_state)
          * the M2-off path; M2 on bypasses PRR entirely (see
          * skyline_cong_control()'s doc comment).
          */
-        flow->prr_delivered = 0;
+        if (!(flow->config.feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND))
+            flow->prr_delivered = 0;
         flow->recovery_active = 1;
     } else if (new_state == TCP_CA_Open || new_state == TCP_CA_Disorder) {
         if (!flow->recovery_active)
@@ -1920,7 +2021,7 @@ static __always_inline void skyline_tx_start(struct sock *sk)
 {
     struct skyline_flow_state *flow = skyline_flow_get(sk);
 
-    if (flow)
+    if (flow && !(flow->config.feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND))
         flow->epoch_start_ns = bpf_ktime_get_ns();
 }
 

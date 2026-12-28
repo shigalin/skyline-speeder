@@ -276,7 +276,8 @@ under `/opt/skyline-speeder` so the kernel can resolve aliases on reinstall.
 On failure it removes only empty directories it created. Before replacing
 configuration or programs, both modes require a writable destination BPF
 directory and reject individual mounts on the three destination files.
-`--check` creates no directories. If the destination is missing, it checks
+`--check` creates no directories. It rejects a file or dangling symlink
+in the destination directory path. For missing directories it checks
 the nearest existing parent for write access.
 
 Exit code of `--check`: non-zero when the distribution, service manager, kernel, BTF or cgroup requirement is

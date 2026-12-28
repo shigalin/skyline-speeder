@@ -1627,7 +1627,11 @@ check_bpf_targets() {
     local dir=/opt/skyline-speeder/bpf path file
     # --check creates nothing. Test the nearest existing directory on a fresh install.
     for path in "$dir" /opt/skyline-speeder /opt /; do
-        [ -d "$path" ] || continue
+        if [ ! -d "$path" ]; then
+            # Only a missing component can be created by install -d.
+            [ ! -e "$path" ] && [ ! -L "$path" ] || die "$path is not a directory."
+            continue
+        fi
         [ -w "$path" ] || die "$path is not writable. Check for a read-only mount."
         break
     done
