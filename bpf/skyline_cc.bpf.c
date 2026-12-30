@@ -352,22 +352,6 @@ static __always_inline __u64 skyline_rate_sample_bps(struct tcp_sock *tp,
     return bytes * 8ULL * USEC_PER_SEC / interval;
 }
 
-/* Private to the TCP controller. Keep the shared map layouts unchanged. */
-struct skyline_recovery {
-    __u64 since_ns;
-    __u32 una;
-    __u32 delivered;
-    __u32 retrans;
-    bool stalled;
-};
-
-static __always_inline struct skyline_recovery *skyline_recovery_state(struct tcp_sock *tp)
-{
-    _Static_assert(sizeof(struct skyline_recovery) <= sizeof(tp->inet_conn.icsk_ca_priv),
-                   "recovery state exceeds TCP congestion control storage");
-    return (void *)tp->inet_conn.icsk_ca_priv;
-}
-
 /* Starts the flow's model over on the configuration skyline_adopt_config()
  * just put in flow->config.
  */
@@ -375,9 +359,6 @@ static __always_inline void skyline_reset_generation(struct skyline_flow_state *
                                                   struct tcp_sock *tp, bool switching)
 {
     flow->mode = SKYLINE_MODE_STARTUP;
-    if ((flow->config.feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) &&
-        !skyline_fixed_mode(&flow->config))
-        *skyline_recovery_state(tp) = (struct skyline_recovery){0};
     flow->plateau_rounds = 0;
     flow->prior_cwnd = tp->snd_cwnd;
     if (!(flow->config.feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND)) {
@@ -1815,62 +1796,6 @@ void BPF_PROG(skyline_init, struct sock *sk)
         skyline_apply_auto_pacing_rate(sk, tp);
 }
 
-/* A cumulative hole alone is common on a lossy path. Require retransmissions
- * to outnumber fresh deliveries over at least one SRTT, with at most one
- * MSS of cumulative progress and little SACK progress. No ACK, no timer:
- * this can only restrict the next send, never initiate a retransmission. */
-static __always_inline bool skyline_ack_stalled(struct sock *sk, struct tcp_sock *tp,
-                                               struct skyline_recovery *r, __u32 mode)
-{
-    __u32 state = skyline_icsk(sk)->icsk_ca_state;
-    __u32 srtt = tp->srtt_us >> 3;
-    __u32 delivered = tp->delivered - r->delivered;
-    __u32 retrans = tp->total_retrans - r->retrans;
-    __u64 now;
-
-    if ((state != TCP_CA_Recovery && state != TCP_CA_Loss) || !tp->packets_out || !srtt) {
-        r->since_ns = 0;
-        r->stalled = false;
-        return false;
-    }
-    now = bpf_ktime_get_ns();
-    if (!r->since_ns || tp->snd_una - r->una > tp->mss_cache ||
-        delivered > max_t(__u32, 1U, tp->packets_out / 16U)) {
-        r->since_ns = now;
-        r->una = tp->snd_una;
-        r->delivered = tp->delivered;
-        r->retrans = tp->total_retrans;
-        r->stalled = false;
-    } else if (!r->stalled && retrans >= 2 && retrans > delivered &&
-               now - r->since_ns >= srtt * 1000ULL) {
-        r->stalled = true;
-        skyline_emit(sk, SKYLINE_EVENT_ACK_STALL, mode, (now - r->since_ns) / 1000U, retrans);
-    }
-    return r->stalled;
-}
-
-/* Never raise a window or pacing rate already limited by the adaptive model. */
-static __always_inline void skyline_limit_ack_stall(struct sock *sk, struct tcp_sock *tp,
-                                                   struct skyline_flow_state *flow,
-                                                   __u32 previous, bool *paced)
-{
-    const struct skyline_config *config = &flow->config;
-    __u64 reference = flow->bw_bps ?: flow->handoff_bw_bps;
-
-    if (!skyline_ack_stalled(sk, tp, skyline_recovery_state(tp), flow->mode))
-        return;
-    previous = max_t(__u32, previous, skyline_min_cwnd(config));
-    tp->snd_cwnd = min_t(__u32, tp->snd_cwnd, previous);
-    if ((config->feature_mask & SKYLINE_FEATURE_PACING) && reference) {
-        __u64 ceiling = skyline_handoff_limit(tp, flow, config, reference, 1000U);
-
-        if (sk->sk_pacing_rate > ceiling) {
-            sk->sk_pacing_rate = ceiling;
-            *paced = true;
-        }
-    }
-}
-
 SEC("struct_ops")
 void BPF_PROG(skyline_cong_control, struct sock *sk, __u32 ack, int flag,
               const struct rate_sample *sample)
@@ -1976,11 +1901,8 @@ void BPF_PROG(skyline_cong_control, struct sock *sk, __u32 ack, int flag,
         skyline_apply_pacing(sk, tp, flow, config, &paced, inflation, allowance);
 
         if (config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) {
-            __u32 previous = tp->snd_cwnd;
-
             skyline_set_cwnd_target(tp, flow, config, sample->acked_sacked,
                                     icsk->icsk_ca_state == TCP_CA_Loss, inflation, allowance);
-            skyline_limit_ack_stall(sk, tp, flow, previous, &paced);
         } else if (icsk->icsk_ca_state == TCP_CA_CWR || icsk->icsk_ca_state == TCP_CA_Recovery) {
             /* The kernel's own split (tcp_cong_control()): PRR while a
              * reduction is under way -- CWR and Recovery -- and growth
@@ -2023,8 +1945,11 @@ __u32 BPF_PROG(skyline_ssthresh, struct sock *sk)
     if (!flow || !skyline_has_config(flow))
         return max_t(__u32, tp->snd_cwnd * SKYLINE_CUBIC_BETA_PERMILLE / 1000U, 2U);
     flow->prior_cwnd = tp->snd_cwnd;
-    /* M2 applies queue and ACK stall limits without a loss-based
-     * ssthresh cut. M2 off keeps the exact CUBIC-beta cut (B1/B2 neutrality).
+    /* M2 on means "never reduce because of loss" -- the queue-delay/ECN
+     * guardrail (flow->queue_clamped) is the only thing still allowed to
+     * restrain the flow, and it acts through
+     * skyline_set_cwnd_target()/skyline_apply_pacing()'s gain clamp, not through
+     * ssthresh. M2 off keeps the exact CUBIC-beta cut (B1/B2 neutrality).
      */
     if (flow->config.feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND)
         return max_t(__u32, tp->snd_cwnd, 2U);

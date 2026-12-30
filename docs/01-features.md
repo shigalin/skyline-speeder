@@ -82,7 +82,6 @@ On a long-haul link that drops packets at random, for reasons that have nothing 
 - **Compensate and pace.** A path that loses a fraction `p` of packets delivers only `1 - p` of what is sent, so the rate is scaled up by `1 / (1 - p)`, to a ceiling, and leaves evenly spaced through the `fq` qdisc rather than in bursts.
 - **Two phases.** STARTUP climbs quickly to the path's bandwidth; once the measured bandwidth stops growing, CRUISE holds it.
 - **Congestion protection.** Excess queueing delay and ECN CE marks trigger a guardrail. Adaptive CRUISE can ease an ordinary queue cut. CE and severe queueing block the extra gain.
-- **ACK stall protection.** When retransmissions continue with little cumulative ACK and delivery progress, adaptive mode pauses window growth and suppresses extra pacing gain. Fixed mode bypasses this protection.
 - **Short responses first.** Each connection's handshake and first 64 KiB go out twice, 10 ms apart, so one lost packet costs milliseconds instead of a retransmission timer, for about 64 KiB of extra traffic per connection.
 
 A Rust daemon, `skyline-speederd`, loads the BPF programs, which the kernel verifier checks at load, and changes coefficients online; `ssctl` is its command line. Every feature, with its default, its cost and its switch: [Configuration](#configuration). Each mechanism in detail: [docs/03-design.md](03-design.md).
@@ -109,7 +108,7 @@ The shipped defaults are tuned values; **most deployments should change nothing.
 
 | Feature | Default | What it does | Switch |
 |---|---|---|---|
-| [skyline_cc and its modules](#modules) | on, for every new TCP connection | sets window and pacing from measured bandwidth and limits growth during ACK stalls | `ssctl enable`, `ssctl drain` |
+| [skyline_cc and its modules](#modules) | on, for every new TCP connection | sets window and pacing from measured bandwidth | `ssctl enable`, `ssctl drain` |
 | [Coefficients](#coefficients) | tuned values | baseline gains, adaptive CRUISE allowance, guardrail, caps and startup behaviour. The kernel can impose a lower window cap. | `ssctl set-module-config` |
 | [Fixed rate](#fixed-rate) | off | targets 100 Mbps per TCP connection with M2 and M4 enabled, plus loss compensation with M3. `ssctl flows` lists all 17 configured tuning values separately. | `ssctl mode fixed-100` or `ssctl mode adaptive`. At install time use `--fixed-100` or `--no-fixed-100`. |
 | [First-flight redundancy](#first-flight-redundancy) | on | sends each connection's handshake and first 64 KiB twice | `ssctl set-redundancy` |
@@ -118,7 +117,7 @@ The shipped defaults are tuned values; **most deployments should change nothing.
 | [Dynamic RTO floor and ceiling](#dynamic-rto-floor-and-ceiling) | off | bounds each connection's retransmission timeout | `ssctl set-rack-rto` |
 | [Retransmit DSCP marking](#retransmit-dscp-marking) | off | marks retransmissions for the network upstream | `ssctl set-retransmit-dscp` |
 | [Global loss-detection sysctls](#global-loss-detection-sysctls) | the host's own | three `net.ipv4` sysctls the daemon can set at start | `[rack_tuning]` |
-| [Event log](#event-log) | on, rotated at 8 MiB | records mode switches, loss events, guardrail trips and ACK stall protection | `[runtime] events_max_mib` |
+| [Event log](#event-log) | on, rotated at 8 MiB | one line per mode switch, loss event and guardrail trip | `[runtime] events_max_mib` |
 | [Error reports](#error-reports) | asked after an error; sent only on `y` | an error report to the developers when an install, upgrade or the daemon fails | the question; `SKYLINE_FEEDBACK` |
 
 Live tuning lasts until the daemon restarts. [Keeping a change](#keeping-a-change-across-restarts) makes it permanent. Every line of `ssctl status` and `ssctl flows` is explained [at the end of this section](#reading-ssctl-status-and-ssctl-flows).
@@ -129,7 +128,7 @@ Live tuning lasts until the daemon restarts. [Keeping a change](#keeping-a-chang
 
 | Module | What it does | Switched off |
 |---|---|---|
-| `adaptive-cwnd` (M2) | Sets the window from measured bandwidth and limits growth during an ACK stall in adaptive mode | the window grows and shrinks on loss as in the kernel's own TCP |
+| `adaptive-cwnd` (M2) | Sets the window from measured bandwidth; this is where the speedup comes from | the window grows and shrinks on loss as in the kernel's own TCP |
 | `loss-classifier` (M3) | Loss compensation: scales the estimate up by the measured loss rate instead of backing off | no compensation |
 | `pacing` (M4) | Spreads sending evenly at the target rate | the kernel's default pacing rate |
 | `early-loss` (M1) | Earlier loss visibility (an observation counter on current kernels) | no difference in what is sent |
@@ -305,7 +304,7 @@ The host's own values by default. A `[rack_tuning]` section in the config makes 
 
 ### Event log
 
-On by default. The mode switches, loss events, guardrail trips, ACK stall protection events (type 12), window undos and configuration switches of every skyline_cc connection go into `/run/skyline-speeder/events.jsonl`, one JSON line each, keyed by socket cookie. `/run` lives in memory, so past `events_max_mib` (8 MiB, under `[runtime]`) the file is rotated to `events.jsonl.1`, replacing the one before, so the log never takes much more than twice that; 0 turns the log off, and a change needs a daemon restart. The event codes are in [docs/02-interface-reference.md](02-interface-reference.md) §8; guardrail trips are type 9, which `ssctl flows` points to under *guardrail trips*.
+On by default. The mode switches, loss events, guardrail trips, window undos and configuration switches of every skyline_cc connection go into `/run/skyline-speeder/events.jsonl`, one JSON line each, keyed by socket cookie. `/run` lives in memory, so past `events_max_mib` (8 MiB, under `[runtime]`) the file is rotated to `events.jsonl.1`, replacing the one before, so the log never takes much more than twice that; 0 turns the log off, and a change needs a daemon restart. The event codes are in [docs/02-interface-reference.md](02-interface-reference.md) §8; guardrail trips are type 9, which `ssctl flows` points to under *guardrail trips*.
 
 ### Error reports
 

@@ -28,8 +28,10 @@
  * it into a 1/(1-p) compensation factor for bw_bps's systematic (1-p)
  * under-provisioning (bw_bps is a *delivered*-rate filter) -- see
  * skyline_loss_inflation_permille(). skyline_ssthresh() never reduces cwnd when M2
- * is on. The adaptive path applies the queue-delay/ECN guardrail and
- * temporary limits during ACK stalls.
+ * is on -- the queue-delay/ECN guardrail (flow->queue_clamped) is the only
+ * thing still allowed to restrain the flow, acting by clamping the gain
+ * skyline_set_cwnd_target()/skyline_apply_pacing() use (`guardrail_gain_permille`),
+ * and, for sustained low delivery, temporarily limiting cwnd.
  */
 #define SKYLINE_ABI_VERSION 9
 /* Slots in skyline_flow_state.bw_samples, and so the largest bw_window_rtts.
@@ -129,7 +131,6 @@ enum skyline_event_type {
      * state = flow->mode before the switch.
      */
     SKYLINE_EVENT_GENERATION_SWITCH = 11,
-    SKYLINE_EVENT_ACK_STALL = 12, /* observation time (us), retransmitted packets */
 };
 
 struct skyline_config {
@@ -334,7 +335,8 @@ struct skyline_flow_state {
     __u32 last_loss_rate_delivered;
     /* Zero or a nonzero skyline_clamp state. Re-evaluated by
      * skyline_update_model() every round. Set when the queue-
-     * delay guardrail trips or a fresh ECN CE mark lands. Consumed by
+     * delay guardrail trips or a fresh ECN CE mark lands -- the only thing
+     * still allowed to restrain a loss-tolerant flow. Consumed by
      * skyline_set_cwnd_target() and skyline_apply_pacing(), which use
      * guardrail_gain_permille as the baseline instead of the mode gain.
      * The trial can also cap cwnd at drain_cwnd. Clearing the

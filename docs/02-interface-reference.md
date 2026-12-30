@@ -634,9 +634,9 @@ the mode when the event happened: `SKYLINE_MODE_STARTUP` (0) or `SKYLINE_MODE_CR
 | 9 | GUARDRAIL | Queueing delay when it fired (microseconds). `value_a` ≤ `value_b` (or `value_b` is 0, i.e. the queue check is off) means this one was triggered by a new ECN CE mark | Guardrail threshold (microseconds) |
 | 10 | UNDO_CWND | Restore-target cwnd | cwnd actually returned to the kernel |
 | 11 | GENERATION_SWITCH | Configuration generation number before the switch | Configuration generation number after the switch (however many times configuration was sent within one round, it switches straight to the latest generation) |
-| 12 | ACK_STALL | Time observed before adaptive stall protection started (µs) | Packets retransmitted over that interval |
 
-Codes 3–8 remain reserved. Event 12 requires an updated CC object.
+(The numbering is not contiguous: 3-8 are reserved gaps that the current implementation never produces and that
+consumers need not handle; consumers can rely on the numbers 1/2/9/10/11 staying fixed.)
 
 Over the same period, the number of type 9 events equals the increase in `metrics.guardrail_hits`, and type 2 and
 type 1 correspond to `loss_events` and `state_transitions` respectively -- provided no events were lost: when the ring

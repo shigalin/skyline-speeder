@@ -362,18 +362,9 @@ above ssthresh back down to ssthresh, so since 0.5.2 this branch calls it only w
 (before that, a flow whose `initial_cwnd_packets` was below the floor was pressed back to ssthresh on the first ACK
 after Loss ended).
 
-**ACK stall protection.** M2 keeps `skyline_ssthresh()` unchanged on loss. In Recovery or Loss,
-observe at least one smoothed RTT with packets outstanding. Pause adaptive window growth if
-cumulative ACK progress is at most one MSS, newly delivered packets including SACKs are at
-most `max(1, packets_out / 16)`, and at least two retransmissions outnumber those deliveries.
-Progress beyond either threshold or leaving recovery clears the pause. The check runs on ACKs
-and cannot retransmit or wake a silent connection.
-
-During a stall, M2 limits the window to the larger of its pre-update value and the configured
-minimum. M4 caps pacing at the bandwidth estimate (or its handoff reference), subject to the
-pacing floor. These limits never raise a lower model target or override hard caps.
-Fixed mode and the M2-off path bypass this check. The observation in TCP's per-socket
-`icsk_ca_priv` resets when the flow adopts a new configuration.
+**Never cut the window because of loss**: with M2 on, `skyline_ssthresh()` simply returns the current cwnd unchanged
+and computes no reduction at all -- the most direct expression of the design principle "loss carries no congestion
+information by default". The only thing that can still restrain a flow is the guardrail below.
 
 **Queue-delay/ECN guardrail**. Each round with M2 on, `flow->queue_clamped` is nonzero if queueing exceeds the
 threshold or a fresh ECN CE mark appears. The baseline gain then becomes `guardrail_gain`. Before any CRUISE
