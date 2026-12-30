@@ -132,10 +132,23 @@ fn carrying_traffic(status: &RuntimeStatus) -> bool {
     status.enabled && status.guard.live.tcp_congestion_control == SKYLINE_CC_NAME
 }
 
-fn fixed_120_selected(status: &RuntimeStatus) -> bool {
-    status.fixed_120_mbps
+fn fixed_selected(status: &RuntimeStatus) -> bool {
+    (status.fixed_100_mbps || status.fixed_120_mbps == Some(true))
         && status.modules.contains(&Module::AdaptiveCwnd)
         && status.modules.contains(&Module::Pacing)
+}
+
+fn loss_compensation(status: &RuntimeStatus) -> bool {
+    status.modules.contains(&Module::LossClassifier)
+        && (status.modules.contains(&Module::AdaptiveCwnd)
+            || status.modules.contains(&Module::Pacing))
+        && !(status.fixed_120_mbps == Some(true) && fixed_selected(status))
+        && loss_ceiling_percent(&status.module_tuning) > 0.0
+}
+
+fn loss_ceiling_percent(tuning: &ModuleTuningConfig) -> f64 {
+    // Use the same whole permille as the kernel, including sub-percent caps.
+    (tuning.loss_inflation_max_ratio * 1000.0).round() / 10.0
 }
 
 // An upgrade can retain a custom CC object. Neither the daemon version
@@ -143,7 +156,7 @@ fn fixed_120_selected(status: &RuntimeStatus) -> bool {
 fn cruise_compatibility(page: &mut Page<'_>, status: &RuntimeStatus) {
     if status.enabled
         && status.modules.contains(&Module::AdaptiveCwnd)
-        && !fixed_120_selected(status)
+        && !fixed_selected(status)
         && status.cc_cruise_guards != Some(true)
     {
         page.note(
@@ -283,7 +296,7 @@ pub fn status(theme: &Theme, response: &Response) -> String {
         &status.fallback_cc,
     );
 
-    let fixed = status.enabled && fixed_120_selected(status);
+    let fixed = status.enabled && fixed_selected(status);
     let mut modules = String::new();
     for module in ALL_MODULES {
         // Same rule as PARAMETERS in the flows report: a tick means "acting
@@ -291,7 +304,7 @@ pub fn status(theme: &Theme, response: &Response) -> String {
         // nothing is attached is not ticked.
         let on = status.enabled
             && status.modules.contains(&module)
-            && !(fixed && module == Module::LossClassifier);
+            && (module != Module::LossClassifier || loss_compensation(status));
         let text = format!(
             "{} {}",
             theme.mark(if on { Mark::Good } else { Mark::Off }),
@@ -307,21 +320,32 @@ pub fn status(theme: &Theme, response: &Response) -> String {
         modules.push_str(&text);
     }
     page.row(Mark::Info, "modules", &modules);
-    if status.fixed_120_mbps {
+    if status.fixed_120_mbps == Some(true) {
         if fixed {
-            page.row(
-                Mark::Info,
-                "send mode",
-                "fixed 120 Mb/s per flow, subject to hard caps",
-            );
-            if status.modules.contains(&Module::LossClassifier) {
-                page.note("M3 is configured but fixed mode skips loss compensation.");
-            }
+            page.row(Mark::Info, "send mode", "legacy fixed 120 Mb/s per flow");
         } else {
             page.row(
                 Mark::Off,
                 "send mode",
-                "fixed 120 Mb/s configured, requires active M2 and M4",
+                "legacy fixed 120 Mb/s configured, requires active M2 and M4",
+            );
+        }
+    } else if status.fixed_100_mbps {
+        if fixed {
+            page.row(
+                Mark::Info,
+                "send mode",
+                if loss_compensation(status) {
+                    "fixed 100 Mb/s per flow plus loss compensation, subject to hard caps"
+                } else {
+                    "fixed 100 Mb/s per flow, subject to hard caps"
+                },
+            );
+        } else {
+            page.row(
+                Mark::Off,
+                "send mode",
+                "fixed 100 Mb/s configured, requires active M2 and M4",
             );
         }
     } else if status.enabled && status.modules.contains(&Module::AdaptiveCwnd) {
@@ -983,7 +1007,8 @@ fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, f
             mark,
             "pacing rate",
             &format!(
-                "fixed 120 Mb/s per flow, configured cap {} Mb/s",
+                "fixed {} Mb/s per flow, configured cap {} Mb/s",
+                if status.fixed_100_mbps { 100 } else { 120 },
                 tuning.max_pacing_mbps
             ),
         );
@@ -1001,17 +1026,32 @@ fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, f
             ),
         );
         page.note(
-            "The kernel window clamp can override the minimum. No bandwidth estimation, \
-             loss compensation or automatic backoff on queue delay or CE.",
+            "The kernel window clamp can override the minimum. No bandwidth estimation \
+             or backoff below the fixed rate.",
+        );
+        if !status.fixed_100_mbps {
+            return;
+        }
+        page.row(
+            if loss_compensation(status) {
+                mark
+            } else {
+                Mark::Off
+            },
+            "loss compensation",
+            &format!(
+                "for loss up to {}%, continues through queueing, paused on CE",
+                loss_ceiling_percent(tuning)
+            ),
         );
         return;
     }
-    if status.fixed_120_mbps {
-        page.note("Fixed 120 Mb/s is inactive without both adaptive-cwnd and pacing.");
+    if status.fixed_100_mbps || status.fixed_120_mbps == Some(true) {
+        page.note("Fixed pacing is inactive without both adaptive-cwnd and pacing.");
     }
     let on = |module: Module| status.enabled && status.modules.contains(&module);
     let m2 = on(Module::AdaptiveCwnd);
-    let m3 = on(Module::LossClassifier);
+    let m3 = status.enabled && loss_compensation(status);
     let m4 = on(Module::Pacing);
 
     page.row(
@@ -1062,10 +1102,7 @@ fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, f
     page.row(
         if m3 { Mark::Good } else { Mark::Off },
         "loss compensation",
-        &format!(
-            "up to {:.0}% of the measured loss rate",
-            tuning.loss_inflation_max_ratio * 100.0
-        ),
+        &format!("for loss up to {}%", loss_ceiling_percent(tuning)),
     );
     page.row(
         if m2 || m4 { Mark::Good } else { Mark::Off },
@@ -1108,7 +1145,7 @@ fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, f
 /// The coefficients the daemon is running right now, grouped by what they
 /// do rather than by which table of the configuration file they come from.
 fn parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus) {
-    let fixed = fixed_120_selected(status);
+    let fixed = fixed_selected(status);
     if status.enabled {
         page.section("PARAMETERS IN FORCE");
     } else {
@@ -1339,11 +1376,15 @@ fn decisions(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus) {
                 &format!("of {} rounds", count(metrics.guardrail_rounds)),
             ),
         );
-        if metrics.guardrail_hits > 0 && status.fixed_120_mbps {
+        if metrics.guardrail_hits > 0 && fixed_selected(status) && loss_compensation(status) {
             page.note(
                 "Queue delay and ECN marks are counted across module changes. \
-                 In fixed mode they do not reduce the target (events.jsonl: type 9).",
+                 Only a fresh CE mark pauses fixed-mode loss compensation (events.jsonl: type 9).",
             );
+        } else if metrics.guardrail_hits > 0
+            && (status.fixed_100_mbps || status.fixed_120_mbps == Some(true))
+        {
+            page.note("Queue delay and ECN marks are counted across module changes (events.jsonl: type 9).");
         } else if metrics.guardrail_hits > 0 && status.cc_cruise_guards == Some(true) {
             page.note(
                 "The applied gain can vary. A hit records excess queue delay or an ECN mark \
@@ -1693,7 +1734,8 @@ mod tests {
             enabled: true,
             generation: 4,
             modules: vec![Module::AdaptiveCwnd, Module::Pacing],
-            fixed_120_mbps: false,
+            fixed_100_mbps: false,
+            fixed_120_mbps: None,
             cc_cruise_guards: Some(true),
             fallback_cc: "bbr".to_owned(),
             active_flows: 14,
@@ -1753,6 +1795,8 @@ mod tests {
                 }),
             },
             module_tuning: ModuleTuningConfig::from_config(&shipped),
+            adaptive_loss_inflation_max_ratio: None,
+            fixed_loss_inflation_max_ratio: None,
             capabilities: CapabilityReport {
                 kernel_release: "6.12.63+deb13-cloud-amd64".to_owned(),
                 btf: true,
@@ -1854,20 +1898,53 @@ mod tests {
         let theme = theme();
         let mut config = healthy();
         config.modules.push(Module::LossClassifier);
-        config.fixed_120_mbps = true;
+        config.fixed_100_mbps = true;
+        config.module_tuning.loss_inflation_max_ratio = 0.20;
         let running = reply(config.clone(), Some(sample_flows()));
         let summary = status(&theme, &running);
-        assert!(summary.contains("fixed 120 Mb/s"));
-        assert!(summary.contains(&format!("{} M3 loss-classifier", theme.mark(Mark::Off))));
-        assert!(summary.contains("M3 is configured"));
+        assert!(summary.contains("fixed 100 Mb/s"));
+        assert!(summary.contains(&format!("{} M3 loss-classifier", theme.mark(Mark::Good))));
+        assert!(summary.contains("plus loss compensation"));
         let report = flows(&theme, &running);
-        assert!(report.contains("fixed 120 Mb/s"));
+        assert!(report.contains("fixed 100 Mb/s"));
+        assert!(report.contains(&format!("{}  loss compensation", theme.mark(Mark::Good))));
+        assert!(report.contains("for loss up to 20%"));
+        assert!(report.contains("continues through queueing, paused on CE"));
+
+        let mut uncompensated = config.clone();
+        uncompensated.module_tuning.loss_inflation_max_ratio = 0.001;
+        assert!(flows(&theme, &reply(uncompensated.clone(), None)).contains("for loss up to 0.1%"));
+        uncompensated.module_tuning.loss_inflation_max_ratio = 0.0;
+        let disabled = status(&theme, &reply(uncompensated.clone(), None));
+        assert!(!disabled.contains("plus loss compensation"));
+        assert!(disabled.contains(&format!("{} M3 loss-classifier", theme.mark(Mark::Off))));
+        uncompensated.fixed_100_mbps = false;
+        let adaptive = reply(uncompensated.clone(), None);
+        assert!(status(&theme, &adaptive)
+            .contains(&format!("{} M3 loss-classifier", theme.mark(Mark::Off))));
+        assert!(flows(&theme, &adaptive)
+            .contains(&format!("{}  loss compensation", theme.mark(Mark::Off))));
+        uncompensated.fixed_100_mbps = true;
+        uncompensated.module_tuning.loss_inflation_max_ratio = 0.20;
+        uncompensated
+            .modules
+            .retain(|m| *m != Module::LossClassifier);
+        let uncompensated = reply(uncompensated, Some(sample_flows()));
+        assert!(!status(&theme, &uncompensated).contains("plus loss compensation"));
+        assert!(flows(&theme, &uncompensated)
+            .contains(&format!("{}  loss compensation", theme.mark(Mark::Off))));
         assert!(!report.contains("The applied gain can vary"));
         assert!(!report.contains("Adaptive CRUISE"));
         assert!(!report.contains("startup exit"));
         assert!(!report.contains("framework switches"));
 
         config.modules.retain(|m| *m != Module::Pacing);
+        let mut legacy = config.clone();
+        legacy.fixed_100_mbps = false;
+        legacy.fixed_120_mbps = Some(true);
+        let legacy = reply(legacy, None);
+        assert!(status(&theme, &legacy).contains("legacy fixed 120 Mb/s configured"));
+        assert!(flows(&theme, &legacy).contains("Fixed pacing is inactive"));
         let inactive = reply(config, Some(sample_flows()));
         assert!(status(&theme, &inactive).contains("configured"));
         assert!(status(&theme, &inactive)
@@ -1876,6 +1953,7 @@ mod tests {
         assert!(report.contains("startup exit"));
         assert!(report.contains("framework switches"));
         assert!(report.contains("counted across module changes"));
+        assert!(!report.contains("pauses fixed-mode loss compensation"));
         assert!(report.contains(&format!("{}  pacing rate", theme.mark(Mark::Off))));
         assert!(!report.contains("The applied gain can vary"));
         assert!(!report.contains("Adaptive CRUISE"));
@@ -1915,7 +1993,7 @@ mod tests {
     #[test]
     fn fixed_flows_show_all_current_tuning_values() {
         let mut state = healthy();
-        state.fixed_120_mbps = true;
+        state.fixed_100_mbps = true;
         state.module_tuning.min_cwnd_packets = 47;
         state.module_tuning.initial_cwnd_packets = 0;
         state.module_tuning.cruise_pacing_gain = 1.135;

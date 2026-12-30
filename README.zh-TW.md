@@ -30,7 +30,7 @@ Skyline Speeder 是一套單邊 TCP 加速軟體，以 eBPF 程式的形式在�
 
 - **先量測，再傳送：** 壅塞視窗依實測頻寬 × 基準 RTT 設定，丟包不會讓它縮小。
 - **補償丟包，等速傳送：** 依實測丟包率適度提高傳送速率（有上限），再經 `fq` 均勻送出。
-- **只踩一種煞車：** 只有排隊延遲上升或收到 ECN 標記時才降速。
+- **自適應保護。** 排隊延遲上升或收到 ECN 標記時會降速。持續重傳且 ACK 幾乎沒有進展時，也會限制傳送速率和視窗成長。
 - **先顧短回應：** 每條連線的交握與前 64 KiB 資料間隔 10 ms 各送兩份，丟一個封包只多花幾毫秒，不必乾等重傳計時器。
 
 > [!IMPORTANT]
@@ -78,20 +78,20 @@ sudo ./install.sh --check      # 只做預檢，不更動系統
 sudo ./install.sh              # 安裝正式版（本機無法執行時才從原始碼建置）
 sudo ./install.sh --source     # 用目前的原始碼建置
 sudo ./install.sh --release v0.6.4   # 安裝指定的正式版，裝不了就中止
-sudo ./install.sh --source --fixed-120     # 啟用每條連線固定 120 Mbps
-sudo ./install.sh --source --no-fixed-120  # 恢復預設自適應模式
-sudo ./install.sh --reset-tuning     # 安裝或升級時，套用目標版本的 17 項預設參數
+sudo ./install.sh --source --fixed-100     # 啟用每條連線固定 100 Mbps
+sudo ./install.sh --source --no-fixed-100  # 恢復預設自適應模式
+sudo ./install.sh --reset-tuning     # 安裝或升級時，套用目標版本的預設參數
 sudo ./install.sh --uninstall --restore-pre-install   # 解除安裝，並還原安裝前的壅塞控制與 qdisc
 ```
 
-預設使用自適應模式。同時啟用 `adaptive-cwnd` 和 `pacing` 時，`--fixed-120` 將每條連線的目標設為 120 Mbps，不估算頻寬，丟包、排隊或收到 ECN CE 標記時也不主動降速。硬性上限仍生效。升級會保留所選模式，可用 `ssctl status` 查看。
+預設使用自適應模式。啟用 `adaptive-cwnd` 和 `pacing` 後，`--fixed-100` 將每條連線的目標設為 100 Mbps。啟用 `loss-classifier` 時，固定模式在排隊時持續補償封包遺失，收到新的 ECN CE 標記時暫停該輪補償。兩種模式的封包遺失補償上限預設均為 10%，可分別調整。依預設值計算，固定模式的傳送目標最高為 111.1 Mbps。硬性上限仍生效。升級保留所選模式，可用 `ssctl status` 查看。
 
-升級只要再跑一次安裝腳本：它會先讓現有連線排空（最多等 60 秒），再重新掛載 `skyline_cc`。 全新安裝時，巡航傳送增益預設為 `cruise_pacing_gain = 1.10`。升級時預設保留原有參數。加上 `--reset-tuning` 可套用目標版本的 17 項預設參數，設定有變更時會先備份。
+升級只要再跑一次安裝腳本：它會先讓現有連線排空（最多等 60 秒），再重新掛載 `skyline_cc`。 全新安裝時，巡航傳送增益預設為 `cruise_pacing_gain = 1.10`。升級時預設保留原有參數。加上 `--reset-tuning` 可套用目標版本的預設參數，設定有變更時會先備份。
 
 **日常操作：**
 
 ```bash
-sudo ssctl mode fixed-120                       # 切換並儲存每條連線固定 120 Mbps
+sudo ssctl mode fixed-100                       # 切換並儲存每條連線固定 100 Mbps
 sudo ssctl mode adaptive                        # 切換並儲存預設自適應模式
 sudo ssctl drain                                # 平順停用：新連線改走 fallback_cc
 sudo ssctl enable                               # 重新掛載

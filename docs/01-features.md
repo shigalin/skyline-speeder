@@ -38,11 +38,11 @@ git clone https://github.com/shigalin/skyline-speeder.git
 cd skyline-speeder
 sudo ./install.sh              # the published release (builds only where it cannot run)
 sudo ./install.sh --source     # build this tree from source
-sudo ./install.sh --source --fixed-120     # opt in to 120 Mbps per connection
-sudo ./install.sh --source --no-fixed-120  # return to adaptive mode
+sudo ./install.sh --source --fixed-100     # opt in to 100 Mbps per connection
+sudo ./install.sh --source --no-fixed-100  # return to adaptive mode
 sudo ./install.sh --prebuilt   # the published release, or stop
 sudo ./install.sh --check      # preflight only, changes nothing
-sudo ./install.sh --reset-tuning  # install or upgrade with the 17 tuning defaults of the selected version
+sudo ./install.sh --reset-tuning  # install or upgrade with the tuning defaults of the selected version
 sudo ./install.sh --no-enable  # install, but attach nothing that was not attached
 sudo ./install.sh --verbose    # every command's output instead of the progress line
 sudo ./install.sh --uninstall  # remove, put this host on bbr + fq, remove the
@@ -58,7 +58,7 @@ The installer uses the distribution's own package manager and service manager �
 The published release needs no toolchain, only `curl`, `tar` and `iproute2` (the installer installs them): the objects are CO-RE, compiled against a pinned 6.12 header and relocated against this kernel when they load. The prebuilt daemon comes in two builds: one built in AlmaLinux 9, which needs glibc 2.34 or newer with `libelf.so.1` and `libz.so.1` (Debian 12, Ubuntu 22.04, the RHEL 9 family and later; releases up to v0.5.4 were built on Ubuntu 24.04 and need glibc 2.38), and, from v0.4.1, one built in Alpine 3.21 against musl, which Alpine 3.21 and later install together with `libelf`, `zlib`, `zstd-libs` and `libgcc`. On older userspace the default install builds from source by itself, and `--source` does so anywhere. `--release <tag>` pins a version, and `sudo SKYLINE_ARTIFACT_URL=/path/to/tarball ./install.sh --prebuilt` installs a copied artifact on a host with no route to GitHub. From v0.6.0 every release is signed, and the installer checks the signature against the release key in `install.sh` before it unpacks anything. What gets installed is a published release, which can be older than this document and than `main`: a change merged after the latest release reaches the one-line install only with the next one. That holds for the installer too: the bootstrap fetches the latest release's source tree, signed, and checks it against the release key before running anything in it; `bash -s -- --ref main` takes the development tree instead. A release that predates a feature described here (the v0.2.0 release has no qdisc guard, for one) is named as such by the installer.
 
 > [!IMPORTANT]
-> **Upgrading:** run the installer again. By default it keeps saved tuning. Pass `--reset-tuning` to persist the selected version’s 17 module defaults. The installer backs up the old file before changing the tuning. Once the new objects pass the kernel verifier it restarts `skyline-speederd` itself, draining live flows for up to 60 seconds, and attaches `skyline_cc` again, also on a host where it was attached by hand with `ssctl enable`. The mode saved by `ssctl mode` survives the restart. Other live settings changed with `ssctl` do not. A host that was built from source moves to the published release unless you pass `--source` again — on Alpine too, from v0.4.1. Details: [DEPLOY.md](../DEPLOY.md) §10.
+> **Upgrading:** run the installer again. By default it keeps saved tuning. Pass `--reset-tuning` to persist the selected version’s module defaults for both modes. The installer backs up the old file before changing the tuning. Once the new objects pass the kernel verifier it restarts `skyline-speederd` itself, draining live flows for up to 60 seconds, and attaches `skyline_cc` again, also on a host where it was attached by hand with `ssctl enable`. The mode saved by `ssctl mode` survives the restart. Other live settings changed with `ssctl` do not. A host that was built from source moves to the published release unless you pass `--source` again — on Alpine too, from v0.4.1. Details: [DEPLOY.md](../DEPLOY.md) §10.
 
 Day-to-day:
 
@@ -82,6 +82,7 @@ On a long-haul link that drops packets at random, for reasons that have nothing 
 - **Compensate and pace.** A path that loses a fraction `p` of packets delivers only `1 - p` of what is sent, so the rate is scaled up by `1 / (1 - p)`, to a ceiling, and leaves evenly spaced through the `fq` qdisc rather than in bursts.
 - **Two phases.** STARTUP climbs quickly to the path's bandwidth; once the measured bandwidth stops growing, CRUISE holds it.
 - **Congestion protection.** Excess queueing delay and ECN CE marks trigger a guardrail. Adaptive CRUISE can ease an ordinary queue cut. CE and severe queueing block the extra gain.
+- **ACK stall protection.** When retransmissions continue with little cumulative ACK and delivery progress, adaptive mode pauses window growth and suppresses extra pacing gain. Fixed mode bypasses this protection.
 - **Short responses first.** Each connection's handshake and first 64 KiB go out twice, 10 ms apart, so one lost packet costs milliseconds instead of a retransmission timer, for about 64 KiB of extra traffic per connection.
 
 A Rust daemon, `skyline-speederd`, loads the BPF programs, which the kernel verifier checks at load, and changes coefficients online; `ssctl` is its command line. Every feature, with its default, its cost and its switch: [Configuration](#configuration). Each mechanism in detail: [docs/03-design.md](03-design.md).
@@ -108,16 +109,16 @@ The shipped defaults are tuned values; **most deployments should change nothing.
 
 | Feature | Default | What it does | Switch |
 |---|---|---|---|
-| [skyline_cc and its modules](#modules) | on, for every new TCP connection | sets window and pacing from measured bandwidth | `ssctl enable`, `ssctl drain` |
+| [skyline_cc and its modules](#modules) | on, for every new TCP connection | sets window and pacing from measured bandwidth and limits growth during ACK stalls | `ssctl enable`, `ssctl drain` |
 | [Coefficients](#coefficients) | tuned values | baseline gains, adaptive CRUISE allowance, guardrail, caps and startup behaviour. The kernel can impose a lower window cap. | `ssctl set-module-config` |
-| [Fixed rate](#fixed-rate) | off | targets 120 Mbps per TCP connection with M2 and M4 enabled. `ssctl flows` lists all 17 configured tuning values separately. | `ssctl mode fixed-120` or `ssctl mode adaptive`. At install time use `--fixed-120` or `--no-fixed-120`. |
+| [Fixed rate](#fixed-rate) | off | targets 100 Mbps per TCP connection with M2 and M4 enabled, plus loss compensation with M3. `ssctl flows` lists all 17 configured tuning values separately. | `ssctl mode fixed-100` or `ssctl mode adaptive`. At install time use `--fixed-100` or `--no-fixed-100`. |
 | [First-flight redundancy](#first-flight-redundancy) | on | sends each connection's handshake and first 64 KiB twice | `ssctl set-redundancy` |
 | [Drift guard](#drift-guard) | on, every 5 s | keeps skyline_cc and `fq` in place | `[guard]` |
 | [Send buffer ceiling](#send-buffer-ceiling) | at least 64 MiB while attached | raises the most a TCP socket may buffer for sending | `[guard] tcp_wmem_max` |
 | [Dynamic RTO floor and ceiling](#dynamic-rto-floor-and-ceiling) | off | bounds each connection's retransmission timeout | `ssctl set-rack-rto` |
 | [Retransmit DSCP marking](#retransmit-dscp-marking) | off | marks retransmissions for the network upstream | `ssctl set-retransmit-dscp` |
 | [Global loss-detection sysctls](#global-loss-detection-sysctls) | the host's own | three `net.ipv4` sysctls the daemon can set at start | `[rack_tuning]` |
-| [Event log](#event-log) | on, rotated at 8 MiB | one line per mode switch, loss event and guardrail trip | `[runtime] events_max_mib` |
+| [Event log](#event-log) | on, rotated at 8 MiB | records mode switches, loss events, guardrail trips and ACK stall protection | `[runtime] events_max_mib` |
 | [Error reports](#error-reports) | asked after an error; sent only on `y` | an error report to the developers when an install, upgrade or the daemon fails | the question; `SKYLINE_FEEDBACK` |
 
 Live tuning lasts until the daemon restarts. [Keeping a change](#keeping-a-change-across-restarts) makes it permanent. Every line of `ssctl status` and `ssctl flows` is explained [at the end of this section](#reading-ssctl-status-and-ssctl-flows).
@@ -128,7 +129,7 @@ Live tuning lasts until the daemon restarts. [Keeping a change](#keeping-a-chang
 
 | Module | What it does | Switched off |
 |---|---|---|
-| `adaptive-cwnd` (M2) | Sets the window from measured bandwidth; this is where the speedup comes from | the window grows and shrinks on loss as in the kernel's own TCP |
+| `adaptive-cwnd` (M2) | Sets the window from measured bandwidth and limits growth during an ACK stall in adaptive mode | the window grows and shrinks on loss as in the kernel's own TCP |
 | `loss-classifier` (M3) | Loss compensation: scales the estimate up by the measured loss rate instead of backing off | no compensation |
 | `pacing` (M4) | Spreads sending evenly at the target rate | the kernel's default pacing rate |
 | `early-loss` (M1) | Earlier loss visibility (an observation counter on current kernels) | no difference in what is sent |
@@ -146,19 +147,28 @@ ssctl disable --module loss-classifier        # one module off, the others as th
 
 ### Fixed rate
 
-Adaptive mode is the default, including for older files without the top-level
-`fixed_120_mbps` key. Set it to `true` or install with `--fixed-120` to select
-the fixed target. Both `adaptive-cwnd` and `pacing` must be active. The window
+Adaptive mode is the default when neither top-level spelling is present.
+Set `fixed_100_mbps = true` or install with `--fixed-100` to select the fixed target.
+An existing `fixed_120_mbps = true` also selects 100 Mbps on this build. Keep only
+one spelling. Both `adaptive-cwnd` and `pacing` must be active. The window
 then covers two smoothed RTTs at the capped rate after the initial window.
-The sender skips bandwidth estimation, loss compensation and automatic backoff,
+The sender skips bandwidth estimation and never backs off below 100 Mbps,
 including on severe queueing or CE. Slower links can see substantial queueing,
-retransmissions and stalls. The target remains subject to hard caps.
+retransmissions and stalls. The rate remains subject to hard caps.
 
-From v0.6.4, `sudo ssctl mode fixed-120` or `sudo ssctl mode adaptive`
+Retransmissions use the same budget, so a flat 100 Mbps delivers less than that
+on a lossy path. With `loss-classifier` on, the default, the sender raises the
+rate by 1 / (1 − p) for a measured loss rate p. The fixed-mode ceiling of 0.10
+allows up to 111.1 Mbps by default. Compensation continues even with severe
+queueing. A fresh ECN CE mark pauses it for one round. If compensation adds
+retransmissions without improving delivery, turn it off with
+`ssctl disable --module loss-classifier`.
+
+`sudo ssctl mode fixed-100` or `sudo ssctl mode adaptive`
 saves only this switch and applies it without reinstalling or restarting. Existing connections
 switch at their next round boundary. The command leaves the current attachment, modules and
 all tuning values alone. Normal upgrades and tuning resets preserve this choice.
-Use `--no-fixed-120` at install time to restore the adaptive algorithm. Manual file edits
+Use `--no-fixed-100` at install time to restore the adaptive algorithm. Manual file edits
 require a daemon restart.
 
 In fixed mode, `ssctl flows` shows the window minimum, initial value and cap
@@ -177,7 +187,7 @@ Seventeen parameters change online with `ssctl set-module-config`, no restart. E
 | pacing rate | `--cruise-pacing-gain 1.10` `--startup-gain 3.0` `--max-pacing-mbps 1200` | The sending rate as a multiple of measured bandwidth in CRUISE and in STARTUP (the STARTUP gain applies to the window too), and a cap per connection in Mbit/s |
 | congestion window | `--initial-cwnd-packets 100` `--min-cwnd-packets 32` `--max-cwnd-packets 50000` `--cruise-inflight-gain 3.0` | The initial window (0 keeps the kernel's own), the window's floor and ceiling in packets, and how much may be in flight in CRUISE, as a multiple of bandwidth × base RTT |
 | queue guardrail | `--max-queue-delay-ms 70` `--max-queue-delay-ratio 0.6` `--guardrail-gain 0.8` | Delay above the larger of 70 ms and 0.6 × base RTT, or a fresh ECN CE mark, selects the guardrail baseline. Persistent queueing with low delivery can temporarily limit the window. Recovery probes lift that limit only after two measured rounds confirm improvement. Gains of 0 and 1 only cancel the boost |
-| loss compensation | `--loss-inflation-max-ratio 0.10` | The highest loss rate compensated for (0-0.5): rate × 1 / (1 − p), so at most × 1.11 by default. With adaptive cwnd in CRUISE, compensation tapers off and returns in full if delivery falls below 95% of either the previous or the updated estimate, or if the estimate grows by more than 5%. With a one-round window, any drop below the previous estimate restores compensation |
+| loss compensation | `--loss-inflation-max-ratio 0.10` | The multiplier 1 / (1 − p) reaches 1.111× at the default loss ceiling in both modes. With adaptive cwnd in CRUISE, compensation tapers off and returns in full if delivery falls below 95% of either the previous or the updated estimate, or if the estimate grows by more than 5%. With a one-round window, any drop below the previous estimate restores compensation |
 | bandwidth estimate | `--bw-window-rtts 12` `--min-rtt-window-s 30` | The filter tracks peak delivery over 12 measured rounds and the base RTT over 30 s. If the base RTT rises while the guardrail is active, the estimate is limited to the peak of the current flight and the last three measured rounds. With an active slowdown, cwnd growth also stays limited until the estimate settles for a full window without a clamp |
 | startup exit | `--startup-growth-ratio 0.20` `--startup-plateau-rtts 10` | STARTUP ends when the count reaches 10. A measured round with less than 20% growth adds one. Growth of at least 20% resets the count. A guardrail trip adds five after that check. Consecutive trips, a fresh ECN CE mark or queueing above twice the threshold end STARTUP immediately. Application-limited rounds skip the growth check |
 | framework switches | `--disable-prr-pacing` `--disable-auto-pacing` | Used only with `adaptive-cwnd` or `pacing` off, to make that path behave like the kernel's own; leave them on |
@@ -196,7 +206,7 @@ current safeguards cannot be confirmed, `ssctl status` and `ssctl flows`
 warn on the adaptive path. Check the object before relying on the new behaviour.
 
 > [!CAUTION]
-> `set-module-config` replaces **all 17 values**. Omitted parameters revert to the CLI's built-in defaults. Check `ssctl flows` first and pass every value you want to keep. Use `ssctl reset-module-config` to restore the values loaded from the config file.
+> `set-module-config` replaces **all 17 live values**. Omitted parameters revert to built-in defaults for the active send path. Check `ssctl flows` first and pass every value you want to keep. Use `ssctl reset-module-config` to restore the values loaded from the config file.
 
 [docs/usage.md](usage.md) has each parameter's permitted range and four ready-made presets, including a "high random loss" preset for links that really do lose 10-20% at random.
 
@@ -295,7 +305,7 @@ The host's own values by default. A `[rack_tuning]` section in the config makes 
 
 ### Event log
 
-On by default. The mode switches, loss events, guardrail trips, window undos and configuration switches of every skyline_cc connection go into `/run/skyline-speeder/events.jsonl`, one JSON line each, keyed by socket cookie. `/run` lives in memory, so past `events_max_mib` (8 MiB, under `[runtime]`) the file is rotated to `events.jsonl.1`, replacing the one before, so the log never takes much more than twice that; 0 turns the log off, and a change needs a daemon restart. The event codes are in [docs/02-interface-reference.md](02-interface-reference.md) §8; guardrail trips are type 9, which `ssctl flows` points to under *guardrail trips*.
+On by default. The mode switches, loss events, guardrail trips, ACK stall protection events (type 12), window undos and configuration switches of every skyline_cc connection go into `/run/skyline-speeder/events.jsonl`, one JSON line each, keyed by socket cookie. `/run` lives in memory, so past `events_max_mib` (8 MiB, under `[runtime]`) the file is rotated to `events.jsonl.1`, replacing the one before, so the log never takes much more than twice that; 0 turns the log off, and a change needs a daemon restart. The event codes are in [docs/02-interface-reference.md](02-interface-reference.md) §8; guardrail trips are type 9, which `ssctl flows` points to under *guardrail trips*.
 
 ### Error reports
 
@@ -313,7 +323,7 @@ A report you decline is discarded, and `--uninstall` removes `/var/lib/skyline-s
 
 ### Keeping a change across restarts
 
-Only `ssctl mode` saves its selection. Other online changes last until a restart or upgrade. To keep one, put it in `/etc/skyline-speeder/speeder.toml` under the flag's name with `_` for `-`: `max_*`, `initial_cwnd_packets`, `min_cwnd_packets`, `prr_pacing_enabled` and `auto_pacing_enabled` at the top level, `loss_inflation_max_ratio` under `[loss_classifier]`, the gains and the bandwidth-estimate settings under `[adaptive_cwnd]`. Then check the file and restart:
+Only `ssctl mode` saves its selection. Other online changes last until a restart or upgrade. To keep one, put it in `/etc/skyline-speeder/speeder.toml` under the flag's name with `_` for `-`: `max_*`, `initial_cwnd_packets`, `min_cwnd_packets`, `prr_pacing_enabled` and `auto_pacing_enabled` at the top level, `loss_inflation_max_ratio` (adaptive) or `fixed_loss_inflation_max_ratio` (fixed) under `[loss_classifier]`, the gains and the bandwidth-estimate settings under `[adaptive_cwnd]`. Then check the file and restart:
 
 ```bash
 sudo skyline-speederd --config /etc/skyline-speeder/speeder.toml --validate-only
@@ -332,8 +342,8 @@ From 0.5.0, a misspelt key or one in the wrong section fails `--validate-only`, 
 | skyline_cc struct_ops | attached, and how long ago |
 | host default cc | `net.ipv4.tcp_congestion_control`: what new connections get |
 | fallback on drain | `fallback_cc`: what new connections get after `ssctl drain`; the installer sets it to the one the host's sysctl files select at boot, when this kernel has it -- on a fresh install, and again on every upgrade or reinstall unless you set it yourself |
-| modules | A tick means the module acts on traffic now. In fixed mode M3 stays unticked even when configured, since the sender skips loss compensation. Nothing is ticked while detached. |
-| send mode | Adaptive or fixed 120 Mb/s. A fixed setting without both required modules is shown as inactive. An unconfirmed CRUISE warning means the daemon or object did not report support for the current safeguards. |
+| modules | A tick means the module acts on traffic now. Nothing is ticked while detached. M3 stays unticked if its loss ceiling rounds to zero in thousandths. |
+| send mode | Adaptive, fixed 100 Mb/s or legacy fixed 120 Mb/s on an older daemon. Fixed 100 shows whether loss compensation is active. A fixed setting without both required modules is shown as inactive. An unconfirmed CRUISE warning means the daemon or object did not report support for the current safeguards. |
 | live connections | connections on skyline_cc now |
 | DRIFT GUARD | see [Drift guard](#drift-guard); `tcp_wmem maximum`, see [Send buffer ceiling](#send-buffer-ceiling) |
 | KERNEL | the kernel release; every item on `required` must be ticked. `RACK reorder hook` under `optional` needs a patched kernel, and grey is normal |
@@ -354,7 +364,7 @@ From 0.5.0, a misspelt key or one in the wrong section fails `--validate-only`, 
 | window | the counters below run from the attach |
 | ack decisions | ACKs skyline_cc has acted on |
 | loss events | ACKs on which a loss was detected, as a share of ack decisions |
-| guardrail trips | Share of rounds with excess queueing or ECN marking since attach, including rounds before module changes. The counter records the signal. The gain can vary in adaptive mode. In fixed mode this is observation only. |
+| guardrail trips | Share of rounds with excess queueing or ECN marking since attach, including rounds before module changes. The gain can vary in adaptive mode. In fixed mode only a fresh CE mark pauses loss compensation. |
 | cwnd at the cap | ACKs after which the window sat at `max_cwnd_packets`: a limit, not congestion |
 | last 1m | the same three over the last minute: whether it is still going on |
 | mode switches | changes between STARTUP and CRUISE |

@@ -52,7 +52,7 @@ From 0.3.0 on, every `ssctl` subcommand **prints a human-readable report by defa
 
 | Option | Effect |
 |---|---|
-| `--json` | Prints the daemon's raw reply, byte for byte the same as 0.2.0. Scripts that parse the output should always add this option |
+| `--json` | Prints the reply as JSON for scripts. Fields can vary by version. |
 | `--color auto\|always\|never` | Default `auto`: colour only when stdout is a terminal, `NO_COLOR` is not set and `TERM` is not `dumb`. Under a non-UTF-8 locale the symbols fall back to ASCII automatically |
 
 In `--json` mode the sponsor notice line goes to stderr, and stdout carries only JSON.
@@ -70,15 +70,20 @@ exited with 101, which under `set -o pipefail` turned a successful check into a 
 
 ### 2.2 Feature switches (M1-M4 ablation)
 
-`ssctl mode adaptive` and `ssctl mode fixed-120` (alias `set-mode`) select and persist the
+`ssctl mode adaptive` and `ssctl mode fixed-100` (alias `set-mode`) select and persist the
 send mode without restarting the service. The daemon changes only the top-level
-`fixed_120_mbps` key in its own `--config` file. It does not save live tuning, reload
+`fixed_100_mbps` key in its own `--config` file. It does not save live tuning, reload
 other file edits, change modules or attach a detached controller. New connections
 use the selected mode immediately. Existing connections adopt it at their next round
 boundary. Repeating the current choice does not start another generation.
 
-The wire request for fixed mode is `{"command":"set-mode","fixed_120_mbps":true}`. Fixed mode
-requires a compatible CC object on disk and, when attached, in memory. It remains
+For fixed mode, `ssctl` sends `{"command":"set-mode","fixed_100_mbps":true,"supports_fixed_100":true}`.
+For compatibility with 0.6.4, `ssctl mode adaptive` sends `fixed_120_mbps: false`
+and `ssctl mode fixed-120` sends `fixed_120_mbps: true`. Only `fixed-100`
+explicitly requires the new target.
+The daemon accepts `fixed_120_mbps` as a legacy spelling in requests and TOML.
+It rejects duplicate spellings and preserves the spelling in an existing file.
+Fixed mode requires a compatible CC object on disk and, when attached, in memory. It remains
 inactive if M2 or M4 is off. The command reports a failure if it cannot save the
 choice or publish it. If publication fails, the daemon restores the previous file.
 If a concurrent edit or filesystem error prevents rollback, the error identifies
@@ -91,6 +96,13 @@ the retained file. Check both files before restarting.
 | `ssctl drain [--timeout <seconds>]` | Graceful removal: **it first disarms the guard and, while still holding the guard lock, writes `net.ipv4.tcp_congestion_control` back to `fallback_cc`** (a periodic check in progress runs to completion first, and the value it wrote is overwritten right after; even if the rtnl lock is stuck, this wait is only about one `tc` timeout, i.e. around 10 seconds, see "Failure handling" in section 9; after that no check writes `skyline_cc` back again. Whether the drain finally succeeds or times out, the guard stays disarmed), then turns off the cgroup dispatch -- both admission paths are closed first, and the global sysctl first of all, because it admits every process on the host rather than only those in the cgroup; it then waits for existing connections to end on their own (default timeout 300 seconds; if active connections remain at the timeout it reports an error and does not force the removal), and once it has confirmed there are no active connections it unregisters the struct_ops (by then the global default has long stopped pointing at it, so a struct_ops is never unregistered while it is still the default algorithm). When it times out with an error, the struct_ops is still attached, but the sysctl has already been put back, so no new connection uses it (**a drain run over SSH always ends up in this branch** -- the operator's own SSH connection is an existing skyline_cc flow); connections already covered by TC statistics/M1 tier-2 RTO tuning are not affected; only `skyline_cc` is removed. Right after `fallback_cc`, under the same lock, it puts the maximum of `net.ipv4.tcp_wmem` back to what it was before `enable` raised it (from 0.6.0 on), unless something else has changed it since -- then it is left as it is, and the reply says so; the reply's message ends with what was done (`; tcp_wmem put back to 4096 16384 4194304`). drain does not touch any qdisc: `default_qdisc` and the NIC's root qdisc stay `fq`. From the timeout until the unregister or the next `enable`, `draining` in `status` is `true`, and both reports show `DRAINING` and the number of connections skyline_cc is still serving (0.5.1 and earlier reported this state as skyline_cc having been changed by someone else, and suggested running `enable` again). When the TC object is not loaded (`runtime.tc_interface` is unset, is a tunnel, or the NIC does not exist) or `skyline_policy` is not loaded, drain no longer fails: turning off something that is not running counts as done (0.5.1 and earlier reported an error and exited after writing back `fallback_cc` and before waiting for any connection, and the struct_ops stayed attached) |
 
 ### 2.3 Online tuning of the M2/M3/M4 coefficients
+
+`--loss-inflation-max-ratio` sets the ceiling for the active path. The daemon
+keeps the other path's value for the next switch. Both modes default to 0.10.
+When the flag is omitted, `ssctl` sends 0.10 with `use_fixed_loss_default: true`
+so the daemon can select its fixed default at apply time. An explicit value,
+including zero, applies unchanged. Fixed mode requires `supports_fixed_100: true`.
+Reset restores both file values.
 
 | Command | Purpose |
 |---|---|
@@ -146,14 +158,20 @@ terminal too), `ask` (or unset) is the default. The exit status does not change 
 
 ## 3. Unix socket wire protocol
 
-The transport format is a single-line JSON request plus a single-line JSON response, exchanged over a Unix domain
-socket: after connecting, the client writes one line holding the JSON serialisation of a `Request` (terminated by
-`\n`), reads one line holding the JSON serialisation of a `Response`, and may then close the connection.
+The client sends one newline-terminated JSON `ClientRequest` over a Unix domain socket and reads
+one line containing a JSON `Response`. The request fields and the optional capability flag share
+the same top-level object.
+
+Clients that understand `fixed_100_mbps` include `supports_fixed_100: true`
+in requests, for example `{"command":"status","supports_fixed_100":true}`.
+With fixed 100 configured, unmarked status and flows requests (including
+snapshots) receive an upgrade message. While fixed 100 is selected, replies to
+other unmarked requests omit the status payload to prevent a legacy reader from reporting adaptive.
 
 `Request` uses the `command` field as its type tag (kebab-case), for example:
 
 ```json
-{"command": "set-module-config", "config": {"max_pacing_mbps": 1200, ...}}
+{"command": "set-module-config", "supports_fixed_100": true, "config": {"max_pacing_mbps": 1200, ...}}
 ```
 
 Request variants (one-to-one with the `ssctl` subcommands, see section 2): `validate` / `enable` /
@@ -212,7 +230,8 @@ operations. The default readable report is one view of it, not all of it -- for 
 | `enabled` | Whether the `skyline_cc` struct_ops is currently registered |
 | `generation` | Configuration generation counter; the double-buffer switching mechanism is described in `docs/03-design.md` section 11 |
 | `modules` | The subset of M1-M4 modules currently enabled |
-| `fixed_120_mbps` | Configured fixed-rate switch, false when omitted by older daemons. Effective only while attached with both `adaptive-cwnd` and `pacing`. |
+| `fixed_100_mbps` | Configured fixed-rate switch, false when omitted by older daemons. Effective only while attached with both `adaptive-cwnd` and `pacing`. |
+| `fixed_120_mbps` | The current daemon reports `false` in adaptive mode for older scripts and omits this field when fixed 100 is configured. Only a legacy daemon can report `true`, meaning 120 Mbps. |
 | `cc_cruise_guards` | Whether the attached CC object advertises the current adaptive CRUISE safeguards. `false` means unconfirmed. Omitted while detached or by older daemons. This describes the object independently of which modules are active. |
 | `fallback_cc` | Name of the congestion control algorithm new connections use when skyline_cc is not enabled or has been removed |
 | `active_flows` | Number of connections currently using `skyline_cc` |
@@ -223,7 +242,8 @@ operations. The default readable report is one view of it, not all of it -- for 
 | `rack_rto` | M1 tier-2: `config` is the configuration `skyline_policy` is using right now, always off after the daemon starts until `set-rack-rto`/`reset-rack-rto`; `declared` is the `[rack_rto]` in the configuration file, i.e. the value `reset-rack-rto` would send; `stats` are the runtime counters (see the `rack_rto.stats` table below). 0.5.0 and earlier have no `declared` (it decodes as `null`), and `config` reports the file's value even when the BPF side is off |
 | `retransmit_dscp` | DSCP marking: `config` is the configuration the TC program is using right now, always off after the daemon starts until `set-retransmit-dscp`/`reset-retransmit-dscp`; `declared` is the `[retransmit_dscp]` in the configuration file, i.e. the value `reset-retransmit-dscp` would send; `stats` are the runtime counters (see the `retransmit_dscp.stats` table below). 0.5.0 and earlier: as for `rack_rto` |
 | `redundancy` | First-flight redundancy: `config` (the `[redundancy]` in the daemon's memory), `active` (whether the TC program is duplicating right now: skyline_cc is enabled, `enabled = true` and the TC program is loaded, all three at once), `stats` (see the table below; `null` when the TC program is not loaded) |
-| `module_tuning` | All 17 tuning values currently configured in the daemon, including settings the active send mode does not use |
+| `module_tuning` | The 17 live tuning values. `loss_inflation_max_ratio` is the ceiling selected for the active send path |
+| `adaptive_loss_inflation_max_ratio`, `fixed_loss_inflation_max_ratio` | Live loss ceilings for both modes, including the inactive mode. Older daemons omit these fields. |
 | `capabilities` | Kernel capability probe results; see "Capability probes" below |
 | `guard` | State and counters of the cc/qdisc guard; see the `guard` table below. Decodes as all defaults (not armed, counts at 0) when it comes from an old daemon without this field |
 | `uptime_s` | Seconds since the current `skyline-speederd` process started; 0 when it comes from an old daemon without this field |
@@ -240,7 +260,7 @@ operations. The default readable report is one view of it, not all of it -- for 
 | `loss_events` | Number of loss events detected. Several RACK marks within one round count once (de-duplicated by whether `tp->delivered` advanced), so each ACK adds at most 1 and it can be divided directly by `ack_events` |
 | `state_transitions` | Number of STARTUP→CRUISE state switches |
 | `pacing_updates` | ACKs that applied M4 pacing or updated the rate on a configuration change. An ACK that does both counts once. Excludes `init` and routine automatic pacing with M4 off. |
-| `guardrail_hits` | Number of **rounds** with a queue-delay/ECN indication (observation only in fixed-rate mode) (`flow->queue_clamped` set): at most once per flow per round, so divide it by `guardrail_rounds`, not by `ack_events`. Each firing also writes a type 9 event (section 8). In **0.4.x and earlier** this counter also included what is now `cwnd_cap_hits`: 0.4.x's `guardrail_hits` = 0.5.0's `guardrail_hits + cwnd_cap_hits`; a non-zero `guardrail_hits` with `guardrail_rounds` at 0 comes from such an old daemon |
+| `guardrail_hits` | Number of **rounds** with a queue-delay/ECN indication (in fixed mode only fresh CE pauses loss compensation) (`flow->queue_clamped` set): at most once per flow per round, so divide it by `guardrail_rounds`, not by `ack_events`. Each firing also writes a type 9 event (section 8). In **0.4.x and earlier** this counter also included what is now `cwnd_cap_hits`: 0.4.x's `guardrail_hits` = 0.5.0's `guardrail_hits + cwnd_cap_hits`; a non-zero `guardrail_hits` with `guardrail_rounds` at 0 comes from such an old daemon |
 | `hypothetical_early_loss` | An observation counter that increments in step with every `loss_events` count while the `early-loss` module is on -- it only counts and drives no decision (see `docs/03-design.md` section 5) |
 | `prr_adjustments` | Number of times the framework-level PRR reimplementation intervened -- with M2 on this should always be 0 (M2 bypasses this path); non-zero means the bypass logic is not working |
 | `guardrail_rounds` | Number of rounds in which the guardrail was checked: counted once each time a flow with M2 on enters a new round; the denominator of `guardrail_hits`. With M2 off the guardrail is not checked and neither counter moves |
@@ -373,8 +393,9 @@ The sections do not all behave the same way on a version check:
   rises while `metrics.ack_events` does not move). If the size of `struct skyline_config` changed, the daemon reports
   an error when it writes the configuration slot. `metrics` is read by layout; per-CPU values whose size does not
   match are skipped, and the counters are all 0.
-  The first 32-bit word of `.rodata.abi` is the version. When `fixed_120_mbps` is configured, the loader
-  also requires bit 6 in the second word, even if M2 or M4 is temporarily disabled. Older ABI 9 objects
+  The first 32-bit word of `.rodata.abi` is the version. When `fixed_100_mbps` is configured, the loader
+  also requires bit 7 in the second word, even if M2 or M4 is temporarily disabled.
+  Bit 6 identifies the old 120 Mbps implementation. Older ABI 9 objects
   with only the version word remain usable in adaptive mode. Bit 31 of the
   second word advertises the current CRUISE safeguards. It is object
   metadata only and never enters the configuration's `feature_mask`.
@@ -443,24 +464,25 @@ daemon does not report support, `ssctl` warns instead of assuming that
 the new daemon also upgraded a custom object.
 
 **Optional fixed-rate mode.** The default is adaptive. When
-`fixed_120_mbps = true` and both `adaptive-cwnd` and `pacing` are enabled, each
-connection targets 120 Mbps (15,000,000 bytes/s). The configured and socket
-rate caps may lower this value. A higher cap cannot raise the target. The
+`fixed_100_mbps = true` and both `adaptive-cwnd` and `pacing` are enabled, each
+connection targets 100 Mbps (12,500,000 bytes/s). The configured and socket
+rate caps may lower this value. A higher cap cannot raise the target. With
+`loss-classifier` on, the target is multiplied by `1/(1-p)` before the caps, with the
+measured loss rate p limited by `fixed_loss_inflation_max_ratio`. The
 window follows two smoothed RTTs at the capped rate after the initial window,
 subject to the configured packet limits and the kernel window clamp.
 The receiver window and TCP recovery still constrain actual delivery.
 
-The adaptive gain, bandwidth filter and loss compensation descriptions below
+The adaptive gain, bandwidth filter and compensation withdrawal descriptions below
 apply to the model-based paths. In fixed-rate mode the sender skips delivery
-rate estimation. Queue-delay and CE events still update counters, with no
-automatic rate reduction. Existing configuration fields and defaults remain
-available in adaptive mode. See section 6 of `03-design.md`.
+rate estimation and maintains compensation through queueing. A fresh CE mark
+pauses compensation for that round. See section 6 of `03-design.md`.
 
 | Field | Type | Description | Online override |
 |---|---|---|---|
 | `generation` | u32 | Configuration generation counter, must be non-zero; incremented on a change of send mode and automatically by every `enable`, `disable`, `set-`/`reset-module-config` and `set-`/`reset-rack-rto` (the DSCP marking and first-flight redundancy commands do not increment it: their configurations carry no generation number). The BPF side uses it to mark which generation of the configuration each connection is using (the old and new generations in type 11 events); preventing reads of half-old, half-new configuration relies on a separate sequence number, see `docs/03-design.md` section 11 | No (maintained internally) |
 | `enabled_modules` | string[] | The subset of M1-M4 modules enabled at startup, with values `early-loss`/`adaptive-cwnd`/`loss-classifier`/`pacing` | Yes (`ssctl enable`) |
-| `fixed_120_mbps` | bool | Opt in to 120 Mbps per TCP connection with M2 and M4. Defaults to `false` when absent. Independent of the 17 tuning fields. | Yes, `ssctl mode` also saves the choice. Restart after manual edits. |
+| `fixed_100_mbps` | bool | Opt in to 100 Mbps per TCP connection with M2 and M4, plus loss compensation with M3. Defaults to `false` when absent. Independent of the 17 tuning fields. | Yes, `ssctl mode` also saves the choice. Restart after manual edits. |
 | `prr_pacing_enabled` | bool | Switch for the framework-level PRR reimplementation, independent of the four modules above -- in effect by default even when `enabled_modules` is empty (it corrects the problem that "bypassing the kernel's PRR leaves the baseline no longer like-for-like"; it is not an optional feature). With M2 on this path is never executed | Yes (`set-module-config`) |
 | `auto_pacing_enabled` | bool | The pacing rate cap used when M4 is off, equivalent to the kernel's default behaviour; an independent switch, with the same semantics as above | Yes (`set-module-config`) |
 | `fallback_cc` | string | Name of the congestion control algorithm new connections use when `skyline_cc` is not enabled or has been removed (written before every attach by enable, by `ssctl drain` and by the enable unit's ExecStop); must be an algorithm registered in the kernel, or a module `tcp_<name>` the kernel can load automatically, and must not be `skyline_cc` (drain writes it first and then unregisters skyline_cc; rejected from 0.5.2 on). The template value is `cubic`; `install.sh` substitutes the algorithm chosen by the boot-time sysctl configuration, in a configuration it creates and on every later run while the value is still its own choice -- a value set by hand is kept (see `DEPLOY.md` section 2.4) | No |
@@ -494,7 +516,8 @@ small gain.
 
 | Field | Type | Description |
 |---|---|---|
-| `loss_inflation_max_ratio` | f64 | Cap on the compensation for the measured loss rate, range 0.0-0.5. The cwnd/pacing targets are scaled up by `1/(1-measured loss rate)` to offset the underestimate of the "acknowledged rate" that loss causes, and this field caps that scale factor; `0.0` = no compensation, the factor is always 1.0. With M2 on in CRUISE, the excess above 1.0 is withdrawn in 16 steps. A measured round below 95% of either the previous or the updated estimate, or an estimate increase above 5%, restores the full factor. With `bw_window_rtts = 1`, any drop below the previous estimate also restores it (`docs/03-design.md` section 7) |
+| `fixed_loss_inflation_max_ratio` | f64 | Fixed-mode loss ceiling, 0.0–0.5. Defaults to 0.10, allowing 111.1 Mbps before hard caps. Zero disables compensation. |
+| `loss_inflation_max_ratio` | f64 | Adaptive loss ceiling, 0.0–0.5. Templates and the CLI default to 0.10. Omitting the key from the file preserves the legacy value of zero. The cwnd/pacing targets are scaled up by `1/(1-measured loss rate)` to offset the underestimate of the "acknowledged rate" that loss causes, and this field caps that scale factor; `0.0` = no compensation, the factor is always 1.0. With M2 on in CRUISE, the excess above 1.0 is withdrawn in 16 steps. A measured round below 95% of either the previous or the updated estimate, or an estimate increase above 5%, restores the full factor. With `bw_window_rtts = 1`, any drop below the previous estimate also restores it (`docs/03-design.md` section 7) |
 
 ### 6.4 `[rack_tuning]` (M1 tier-1, global sysctl defaults)
 
@@ -589,7 +612,7 @@ The `skyline_cc` module switches are a 32-bit mask on the BPF side:
 | 3 | `PACING` | M4 active pacing |
 | 4 | `PRR` | Framework-level PRR reimplementation, an independent switch (see `prr_pacing_enabled`) |
 | 5 | `AUTO_PACING` | The equivalent pacing cap when M4 is off, an independent switch (see `auto_pacing_enabled`) |
-| 6 | `FIXED_120_MBPS` | Use the fixed 120 Mbps target when both bits 1 and 3 are set. Controlled by `fixed_120_mbps`. |
+| 7 | `FIXED_100_MBPS` | Use the fixed 100 Mbps target when both bits 1 and 3 are set. Bit 2 adds loss compensation. Controlled by `fixed_100_mbps`. |
 
 ## 8. Event codes and counters
 
@@ -611,9 +634,9 @@ the mode when the event happened: `SKYLINE_MODE_STARTUP` (0) or `SKYLINE_MODE_CR
 | 9 | GUARDRAIL | Queueing delay when it fired (microseconds). `value_a` ≤ `value_b` (or `value_b` is 0, i.e. the queue check is off) means this one was triggered by a new ECN CE mark | Guardrail threshold (microseconds) |
 | 10 | UNDO_CWND | Restore-target cwnd | cwnd actually returned to the kernel |
 | 11 | GENERATION_SWITCH | Configuration generation number before the switch | Configuration generation number after the switch (however many times configuration was sent within one round, it switches straight to the latest generation) |
+| 12 | ACK_STALL | Time observed before adaptive stall protection started (µs) | Packets retransmitted over that interval |
 
-(The numbering is not contiguous: 3-8 are reserved gaps that the current implementation never produces and that
-consumers need not handle; consumers can rely on the numbers 1/2/9/10/11 staying fixed.)
+Codes 3–8 remain reserved. Event 12 requires an updated CC object.
 
 Over the same period, the number of type 9 events equals the increase in `metrics.guardrail_hits`, and type 2 and
 type 1 correspond to `loss_events` and `state_transitions` respectively -- provided no events were lost: when the ring

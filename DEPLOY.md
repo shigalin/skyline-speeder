@@ -49,9 +49,9 @@ sv armed      # whether the guard is armed
 # With a source tree (repository root)
 ./install.sh                  # default: install the latest published prebuilt artifact; build from source automatically when this host cannot run it (section 2.1)
 ./install.sh --source         # build from this source tree on this host
-./install.sh --source --fixed-120     # opt in to 120 Mbps per connection
-./install.sh --source --no-fixed-120  # restore adaptive mode
-./install.sh --reset-tuning   # install or upgrade with the target version’s 17 tuning defaults
+./install.sh --source --fixed-100     # opt in to 100 Mbps per connection
+./install.sh --source --no-fixed-100  # restore adaptive mode
+./install.sh --reset-tuning   # install or upgrade with the target version’s tuning defaults
 
 # Without a source tree: Debian/Ubuntu, Fedora and the RHEL family (without curl, first apt-get/dnf install -y curl)
 curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scripts/bootstrap.sh | bash
@@ -237,11 +237,11 @@ the same configuration template.
 |---|---|
 | (no arguments) | Installs the latest release's artifact when this host can run the released binaries; otherwise prints the reason and switches to a source build (section 2.1) |
 | `--source` | Builds from this source tree unconditionally |
-| `--fixed-120` | Persist `fixed_120_mbps = true`. Requires a supporting build. With adaptive-cwnd and pacing active, target 120 Mbps per TCP connection without automatic backoff, including on CE. Socket, configuration and TCP limits still apply. |
-| `--no-fixed-120` | Persist `fixed_120_mbps = false` to restore adaptive mode, the default on a fresh installation or when the key is absent. |
+| `--fixed-100` | Persist `fixed_100_mbps = true`. Requires a supporting build. With adaptive-cwnd and pacing active, target 100 Mbps per TCP connection, plus loss compensation with loss-classifier, without backing off below that, including on CE. Socket, configuration and TCP limits still apply. |
+| `--no-fixed-100` | Restore adaptive mode, the default when neither spelling of the mode switch is present. |
 | `--prebuilt` | Installs only the published artifact: when this host cannot run it, aborts before the first step with `error --prebuilt/--release cannot install here: <reason>` and does not switch to a build |
 | `--release <tag>` | Like `--prebuilt`, pinned to that version (also the way to go back to an older version, section 10.3) |
-| `--reset-tuning` | Use the target template’s 17 module tuning defaults, including on upgrades. Back up the old file before changing it. Works with `--source`, `--prebuilt`, `--release` and `--no-enable`. With `--check` only preview the action. Incompatible with `--uninstall` (section 10.1) |
+| `--reset-tuning` | Use the target template’s tuning defaults for both modes, including on upgrades. Back up the old file before changing it. Works with `--source`, `--prebuilt`, `--release` and `--no-enable`. With `--check` only preview the action. Incompatible with `--uninstall` (section 10.1) |
 | `--check` | Only runs the prerequisite checks and changes nothing: reports which path would be taken (`would install the published release` / `would build from source: <reason>`), whether the packages can be installed, the current congestion control and qdiscs (including the NICs the guard would maintain), the relevant settings systemd-sysctl will write at boot, the settings in `/etc/sysctl.conf` that only `sysctl -p`/`sysctl --system` apply, and the `fallback_cc` the configuration would get (a new one, or an existing one whose value is still the installer's own choice). A source-tree check previews round-count changes (section 10). A prebuilt check reports possible conversions because it does not download the target template. With `SKYLINE_ARTIFACT_URL` set, it reports that it would install that |
 | `--no-enable` | Installs or upgrades and starts the daemon, but does not newly attach `skyline_cc`: it does not enable `skyline-speeder-enable.service`, and does not disable it if it was already enabled; if `skyline_cc` was attached with a bare `ssctl enable` before the upgrade, it runs `ssctl enable` once more after the restart (still a manual attach, not attached automatically at boot). At the end it reports the actual attach state from the new daemon's `enabled` and the current default congestion control, and gives the command to attach |
 | `--verbose` | Draws no progress bar; the output of every subcommand also goes to the screen; the environment variable `SKYLINE_VERBOSE=1` does the same |
@@ -255,10 +255,30 @@ mode change backs up the existing configuration before replacing it.
 The bootstrap script forwards both flags. Use `--source` from a supporting
 checkout if the published artifact predates them. Verify the mode with
 `ssctl status` and check the pacing target and caps with `ssctl flows`.
-From v0.6.4, run `sudo ssctl mode fixed-120` or
+Run `sudo ssctl mode fixed-100` or
 `sudo ssctl mode adaptive` to switch and persist the mode without an
 installer or restart. Existing connections adopt the change at the next
-round. The command leaves the module selection and tuning alone.
+round. The command saves only the mode. Fixed mode keeps compensating
+through queueing, up to 111.1 Mbps at the default loss ceiling of 0.10.
+An ECN CE mark sampled at a round boundary pauses compensation for that round.
+Adaptive mode suspends pacing compensation when the guardrail fires. Its loss
+ceiling is 0.10 in the templates and zero when omitted. Ordinary upgrades keep saved values.
+
+The former `fixed_120_mbps` configuration key and `fixed-120` command spelling
+remain aliases for fixed 100 Mbps with this build. Existing files keep their
+key spelling. Use only one spelling. The installer accepts `--fixed-120`
+and `--no-fixed-120` with both builds. The older target uses its own 120 Mbps
+setting and rejects the 100 Mbps flags. Use matching binaries and CC objects
+for 100 Mbps. Use the current installer for later upgrades too. A retained 0.6.4
+installer can add a duplicate mode key or skip the fixed loss ceiling during a tuning reset.
+When an upgrade moves a running daemon from fixed 120 to fixed 100, the installer
+prints a warning. It reads the old mode from that daemon, so a stopped one gives no warning.
+
+Upgrade `ssctl` alongside the daemon. With fixed 100 selected, old clients get
+an upgrade message on status and flows, so the boot helper times out if it
+still uses a 0.6.4 client. The daemon rejects old clients' `set-module-config`
+while fixed pacing is active. An explicit `reset-module-config` restores both
+modes' startup values.
 
 With a target daemon that supports these checks, in both modes the installer
 verifies the new objects and each object the
@@ -853,7 +873,7 @@ ssctl set-module-config --cruise-pacing-gain 1.3     # M2/M3/M4 coefficients and
 ssctl reset-module-config                            # back to the values in the configuration file
 ```
 
-- `set-module-config` sends all 17 coefficients. Omitted flags take `ssctl`'s built-in defaults, which match
+- `set-module-config` sends all 17 coefficients. Omitted flags take the active mode’s built-in defaults, which match
   the template on a fresh install. For example, the CLI supplies `cruise_pacing_gain = 1.10` even on an
   upgraded host whose configuration file still specifies 1.25. Use `reset-module-config` to restore the
   values loaded at startup. Omitting `--disable-prr-pacing` and `--disable-auto-pacing` enables both features.
@@ -971,15 +991,15 @@ curl -fsSL https://raw.githubusercontent.com/shigalin/skyline-speeder/main/scrip
 
 The prebuilt path reads the selected artifact’s `config/speeder.toml`, including with `--release <tag>`.
 The source path reads `config/speeder-guest.toml`. A fresh install already uses those defaults.
-On upgrade this resets all 17 fields controlled by `ssctl set-module-config`, including the two pacing
-switches and the two round counts. For example, installing the current template changes a saved
+On upgrade this resets the 17 live settings for both modes. The current template saves 18 fields
+because each mode has its own loss ceiling. For example, installing the current template changes a saved
 `cruise_pacing_gain = 1.25` to `1.10`. The reset leaves the enabled modules, guard, RACK/RTO, DSCP,
 redundancy and runtime paths alone. The usual interface and fallback rules still apply (section 2.4).
 
 The installer verifies the candidate before changing the file. If tuning changes, it saves the old file
 next to the resolved configuration path and reports the backup path in the summary. Use separate TOML
 tables and single-line tuning assignments. The reset refuses ambiguous input such as multiline strings,
-inline tuning tables or a target template missing any of the 17 fields. A prebuilt `--check` reports
+inline tuning tables or an incomplete target template (18 fields now, 17 on older targets). A prebuilt `--check` reports
 the planned reset without downloading the artifact. Neither check mode writes a backup.
 
 Just run the installer again, with `--source`/`--no-enable` again if they were used originally (rerunning
@@ -1025,9 +1045,19 @@ After the upgrade:
   The installer recognizes decimal assignments in a separate table, including quoted names and spaces
   inside the table header. If it cannot identify both values safely, it warns and leaves the migration
   unrecorded. Check the values manually or use the template syntax and rerun the installer.
-- Changes made with `ssctl mode` survive restarts. Other live changes exist only in the old daemon's memory. The
-  installer has written the old `ssctl status --json` into the install log, so push them again from it if
-  needed;
+- Changes made with `ssctl mode` survive restarts. Other live overrides expire on restart.
+  Before restarting a running daemon, the installer logs its `ssctl status --json` reply
+  from the configured socket. Under `[runtime]`, write a custom path on one line with
+  single or double quotes, for example `socket_path = '/run/skyline-speeder/custom.sock'`
+  or `socket_path = "/run/skyline-speeder/custom.sock"`. The scripts do not decode TOML
+  escapes. The installer uses the same path to drain and reattach a manually
+  enabled controller. The updated boot scripts also read this setting unless
+  the service sets `SKYLINE_SOCKET`. Older boot scripts need that override
+  for a custom path. If the query fails, the summary says `old status unavailable`.
+  Current builds report both `status.adaptive_loss_inflation_max_ratio` and
+  `status.fixed_loss_inflation_max_ratio`. The 0.6.4 reply only has the adaptive ceiling in
+  `status.module_tuning.loss_inflation_max_ratio`. To keep both ceilings across restarts,
+  set `loss_inflation_max_ratio` and `fixed_loss_inflation_max_ratio` in `[loss_classifier]`.
 - The summary shows `upgraded <old> -> <new>`, or `downgraded <old> -> <new>` when going back to an older
   version (binaries v0.2.0 and earlier have no `--version` and show
   `from a release without --version (v0.2.0 or older)`); confirm with the criteria of section 0.2 that the new
@@ -1065,10 +1095,10 @@ an installer that predates this conversion, adjust both counts yourself before d
 require `bw_window_rtts` in 1–10. Daemons 0.4.x and earlier ignore unknown keys. Versions from 0.5.0 reject
 them, so first remove the keys the error lists.
 
-Before returning to a build that predates fixed pacing, back up the file and
-remove the top-level `fixed_120_mbps` key if present. Even `false` is unknown
-to v0.6.2. `--no-fixed-120` writes `false` on supporting builds and does not
-remove the key. Restore compatible custom BPF objects as well.
+Before downgrading, back up the file and remove `fixed_loss_inflation_max_ratio`
+from `[loss_classifier]` for builds that predate it. For a 120 Mbps build, use
+the old top-level spelling `fixed_120_mbps`. For builds that predate fixed
+pacing, remove the switch entirely. Restore compatible custom BPF objects as well.
 
 ---
 

@@ -44,7 +44,7 @@ The default state after a one-line install:
 
 | Item | Default | Notes |
 |---|---|---|
-| Fixed 120 Mbps per connection | **Off** | Adaptive mode is the default. See below. |
+| Fixed 100 Mbps per connection | **Off** | Adaptive mode is the default. See below. |
 | The four acceleration modules | **All on** | See the next section |
 | Dynamic RTO adjustment | **Off** | Turn it on by hand; see section 5 |
 | DSCP marking of retransmitted packets | **Off, and the value is 0** | ⚠️ See section 6; **you must ask your network administrator before turning it on** |
@@ -70,13 +70,13 @@ sudo ssctl status
 
 ---
 
-### Optional fixed 120 Mbps per connection
+### Optional fixed 100 Mbps per connection
 
 On an installed host with a matching `ssctl` and daemon that support `mode`,
 choose one of the first two commands. No reinstall or service restart is needed.
 
 ```bash
-sudo ssctl mode fixed-120                    # save and select 120 Mbps per connection
+sudo ssctl mode fixed-100                    # save and select 100 Mbps per connection
 sudo ssctl mode adaptive                     # save and restore the default algorithm
 sudo ssctl status                           # check the selected mode
 sudo ssctl flows                            # inspect the target and caps
@@ -85,22 +85,32 @@ sudo ssctl flows                            # inspect the target and caps
 Only the mode is saved. Live tuning and values saved in the file stay separate.
 Existing connections switch at their next round boundary. The command neither
 attaches a detached daemon nor enables missing modules. To check the selection
-even while detached, inspect `status.fixed_120_mbps` in `ssctl status --json`.
-The mode command requires v0.6.4 or later. Upgrade both binaries
+even while detached, inspect `status.fixed_100_mbps` in `ssctl status --json`.
+Use a build that supports fixed 100 Mbps. Upgrade both binaries and BPF objects
 and, on systemd, the service unit once before using it. See [DEPLOY.md](../DEPLOY.md)
 for custom configuration paths and write access.
 
-At install or upgrade, `--fixed-120` and `--no-fixed-120` select the same modes.
-Both the installer and `ssctl mode` use the top-level `fixed_120_mbps` key in
-`/etc/skyline-speeder/speeder.toml`. New installs and files missing the key
-use `false`. Omitting both flags on upgrade preserves the existing choice,
+At install or upgrade, `--fixed-100` and `--no-fixed-100` select the same modes.
+Both the installer and `ssctl mode` use the top-level `fixed_100_mbps` key in
+`/etc/skyline-speeder/speeder.toml`. An existing `fixed_120_mbps` key keeps its
+spelling and selects the same mode (`true` now means 100 Mbps). Use only one key.
+The default is `false` when both are absent. Omitting both flags on upgrade preserves the existing choice,
 even with `--reset-tuning`. This switch is independent of `ssctl set-module-config`.
 A manual file change requires a daemon restart.
 
 With both `adaptive-cwnd` and `pacing` active, fixed mode skips bandwidth
-estimation and targets 120 Mbps per connection, subject to hard caps.
-Loss, queue growth and ECN CE marks do not lower the target. This can cause
-retransmissions or stalls on shared or lower-capacity paths.
+estimation and targets 100 Mbps per connection, subject to hard caps.
+With `loss-classifier` on, the default ceiling of 0.10 allows up to 111.1 Mbps.
+Queueing leaves compensation active. A fresh ECN CE mark pauses it for that round.
+Loss, queue growth and ECN CE marks never lower the rate below 100 Mbps. This can
+cause retransmissions or stalls on shared or lower-capacity paths.
+
+In `[loss_classifier]`, set `fixed_loss_inflation_max_ratio` for fixed mode
+and `loss_inflation_max_ratio` for adaptive mode. Both templates set each to 0.10.
+Omitting the adaptive key in a file keeps compensation disabled for that path.
+`ssctl set-module-config --loss-inflation-max-ratio` changes the active path.
+`ssctl flows` shows that path's value. Switching modes restores the other
+path's own ceiling. Disabling either required module selects the adaptive ceiling.
 
 ## 3. The four acceleration modules and what each one does
 
@@ -180,7 +190,7 @@ sudo ssctl reset-module-config
 | `--cruise-inflight-gain` | **The most it may send beyond the theoretical value in the steady phase** | Holds up better under heavy loss | Cannot get data out under heavy loss | `3.0` |
 | `--cruise-pacing-gain` | **Baseline CRUISE pacing rate as a multiple of estimated bandwidth** | More aggressive, may build a queue | More conservative, lower throughput | `1.10` |
 | `--guardrail-gain` | **Baseline gain for queue or ECN protection** | Smaller reduction | Larger reduction for values above zero. Both 0 and 1 are neutral | `0.8` |
-| `--loss-inflation-max-ratio` | **The highest loss rate it compensates for** (up to 11% more at 0.10, twice as much at 0.5). With adaptive cwnd in CRUISE the boost tapers while delivery holds up | More compensation on random-loss links; on a congested bottleneck, the more it loses the more it sends | Less compensation; less likely to overload the link by itself | `0.10` |
+| `--loss-inflation-max-ratio` | **The highest loss rate it compensates for** (up to 11.1% more at 0.10, 25% more at 0.20). With adaptive cwnd in CRUISE the boost tapers while delivery holds up | More compensation on random-loss links; on a congested bottleneck, the more it loses the more it sends | Less compensation; less likely to overload the link by itself | `0.10` |
 | `--max-queue-delay-ms` | **How many milliseconds of queueing delay count as congestion** | Slows down later; higher latency | Slows down sooner; lower latency | `70` |
 | `--startup-gain` | **How hard a new connection ramps up at the start** | Faster ramp-up; may overshoot | Slower ramp-up, steadier | `3.0` |
 | `--initial-cwnd-packets` | **How many packets to send right from the start** (without probing slowly) | Faster small-file transfers | More conservative | `100` |
@@ -227,13 +237,13 @@ across restarts".
 sudo ssctl set-module-config
 ```
 
-To install or upgrade and persist all 17 defaults in one step, use an installer that supports this option:
+To install or upgrade and persist the defaults for both modes in one step, use an installer that supports this option:
 
 ```bash
 sudo ./install.sh --reset-tuning
 ```
 
-This also replaces any custom values among the 17 fields. The installer backs up a changed file and
+This also replaces any custom values among the 18 saved fields. The installer backs up a changed file and
 keeps independent settings such as the enabled modules and the send buffer ceiling. See
 [DEPLOY.md §10.1](../DEPLOY.md#101-hosts-installed-with-the-one-line-install).
 
@@ -316,8 +326,9 @@ sudo nano /etc/skyline-speeder/speeder.toml
 ```
 
 How command-line parameters map to the config file (replace `-` with `_` in the parameter name): `--max-pacing-mbps`, `--max-cwnd-packets`,
-`--max-queue-delay-ms`, `--max-queue-delay-ratio`, `--initial-cwnd-packets` and `--min-cwnd-packets` are top-level fields;
-`--loss-inflation-max-ratio` is in the `[loss_classifier]` section; the rest (the gains, `--min-rtt-window-s`,
+`--max-queue-delay-ms`, `--max-queue-delay-ratio`, `--initial-cwnd-packets` and `--min-cwnd-packets` are top-level fields.
+In `[loss_classifier]`, `--loss-inflation-max-ratio` maps to `loss_inflation_max_ratio`
+for adaptive mode and `fixed_loss_inflation_max_ratio` for fixed mode. The rest (the gains, `--min-rtt-window-s`,
 `--bw-window-rtts`, `--startup-plateau-rtts`, `--startup-growth-ratio`) are in the `[adaptive_cwnd]` section.
 
 > [!CAUTION]
@@ -339,8 +350,8 @@ sudo systemctl restart skyline-speederd.service    # the attach unit restarts al
 | Parameter | Allowed range | Notes |
 |---|---|---|
 | `--bw-window-rtts` | **1 – 20** | Default 12. The guardrail can cut stale peaks early or hold the estimate if the previous clamp limited delivery. At 1, any drop in measured delivery below the previous estimate restores full loss compensation in CRUISE |
-| `--loss-inflation-max-ratio` | **0 – 0.5** | Default 0.10; 0.5 is the cap hard-coded on the BPF side (500‰) |
-| `--guardrail-gain` | 0 – 1.0 | The daemon rounds gains to thousandths. Rounded gains of 0.000 and 1.000 cancel the boost. Intermediate values keep the ordinary guarded pacing gain at or below 0.999 before the pacing floor and caps. Persistent queueing with falling delivery can also limit the window |
+| `--loss-inflation-max-ratio` | **0 – 0.5** | Both modes default to 0.10. 0.5 is the cap hard-coded on the BPF side (500‰) |
+| `--guardrail-gain` | 0 – 1.0 | The daemon rounds gains to thousandths. Rounded gains of 0.000 and 1.000 cancel the boost. Intermediate values keep the guarded pacing gain at or below 0.999 before the pacing floor and caps. Persistent queueing with falling delivery can also limit the window |
 | `--startup-growth-ratio` | 0 – 1.0 | |
 | `--startup-gain` / `--cruise-*-gain` | **1.0 – 1000** | The larger it is, the more easily a queue builds. The cap was added in 0.5.2: beyond it, the kernel side's 32-bit multiplication of the gain by the loss compensation wraps around to a very small value |
 | `--max-cwnd-packets` | ≥ 4 | |
@@ -356,7 +367,7 @@ Every fractional parameter must be an ordinary number: values such as `nan` and 
 ### The right way to change parameters
 
 ```bash
-# 1. Check CONFIGURED MODULE TUNING in fixed mode or PARAMETERS IN FORCE in adaptive mode
+# 1. This example is for adaptive mode. Check PARAMETERS IN FORCE first.
 sudo ssctl flows
 
 # 2. Pass every value you want to keep, all together (this example only wants to loosen the guardrail to 0.9)

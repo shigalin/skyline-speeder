@@ -30,7 +30,7 @@ It replaces the server's congestion control with `skyline_cc`, built on one assu
 
 - **Measure, then send:** the window follows measured bandwidth × base RTT, and a lost packet never shrinks it.
 - **Compensate and pace:** the rate is scaled up for the measured loss rate, to a ceiling, and leaves evenly spaced through `fq`.
-- **One brake:** only rising queueing delay and ECN marks slow it down.
+- **Adaptive safeguards.** Rising queueing delay and ECN marks can slow sending. Repeated retransmissions with little ACK progress can also limit pacing and window growth.
 - **Short responses first:** each connection's handshake and first 64 KiB go out twice, 10 ms apart, so one lost packet costs milliseconds instead of a retransmission timer.
 
 > [!IMPORTANT]
@@ -78,20 +78,20 @@ sudo ./install.sh --check      # preflight only, changes nothing
 sudo ./install.sh              # the published release (builds only where it cannot run)
 sudo ./install.sh --source     # build this tree from source
 sudo ./install.sh --release v0.6.4   # that published release, or stop
-sudo ./install.sh --source --fixed-120     # opt in to 120 Mbps per connection
-sudo ./install.sh --source --no-fixed-120  # restore adaptive mode
-sudo ./install.sh --reset-tuning     # install or upgrade with the target version's 17 tuning defaults
+sudo ./install.sh --source --fixed-100     # opt in to 100 Mbps per connection
+sudo ./install.sh --source --no-fixed-100  # restore adaptive mode
+sudo ./install.sh --reset-tuning     # install or upgrade with the target version's tuning defaults
 sudo ./install.sh --uninstall --restore-pre-install   # remove, and put back the congestion control and qdisc from before
 ```
 
-Adaptive mode is the default. With both `adaptive-cwnd` and `pacing` enabled, `--fixed-120` targets 120 Mbps per connection without bandwidth estimation or automatic backoff, even on ECN CE. Hard caps still apply. Upgrades keep this setting. Check `ssctl status` for the selected mode.
+Adaptive mode is the default. With both `adaptive-cwnd` and `pacing` enabled, `--fixed-100` targets 100 Mbps per connection. With `loss-classifier` on, compensation continues through queueing and pauses for a round on a fresh ECN CE mark. Both modes default to a 10% loss ceiling. At this setting, fixed mode can send up to 111.1 Mbps. Hard caps still apply. Upgrades keep the selected mode. Check it with `ssctl status`.
 
-To upgrade, run the installer again. It drains live flows for up to 60 seconds and attaches `skyline_cc` again. Fresh installs use `cruise_pacing_gain = 1.10`. Upgrades keep your tuning by default. Use `--reset-tuning` to back up a changed configuration and apply the target version’s 17 tuning defaults.
+To upgrade, run the installer again. It drains live flows for up to 60 seconds and attaches `skyline_cc` again. Fresh installs use `cruise_pacing_gain = 1.10`. Upgrades keep your tuning by default. Use `--reset-tuning` to back up a changed configuration and apply the target version’s tuning defaults.
 
 **Day to day:**
 
 ```bash
-sudo ssctl mode fixed-120                       # select and save 120 Mbps per connection
+sudo ssctl mode fixed-100                       # select and save 100 Mbps per connection
 sudo ssctl mode adaptive                        # restore and save adaptive mode
 sudo ssctl drain                                # graceful detach: new connections go to fallback_cc
 sudo ssctl enable                               # attach again

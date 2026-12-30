@@ -45,10 +45,10 @@
 #   ... | sudo bash -s -- --source      # build from source on this host instead
 #   ... | sudo bash -s -- --release v0.4.0
 #                                       # install that release, not the latest
-#   ... | sudo bash -s -- --reset-tuning # apply the target's 17 tuning defaults
+#   ... | sudo bash -s -- --reset-tuning # apply the target's tuning defaults
 #                                       # on install or upgrade
-#   ... | sudo bash -s -- --fixed-120    # fixed 120 Mbps per connection
-#   ... | sudo bash -s -- --no-fixed-120 # restore adaptive mode
+#   ... | sudo bash -s -- --fixed-100    # fixed 100 Mbps per connection
+#   ... | sudo bash -s -- --no-fixed-100 # restore adaptive mode
 #   ... | sudo bash -s -- --check       # preflight only: installs only what the
 #                                       #   download needs, places no tree
 #   ... | sudo bash -s -- --no-enable   # install without attaching skyline_cc
@@ -477,8 +477,8 @@ main() {
         case "$arg" in
             --uninstall) UNINSTALLING=1 ;;
             --reset-tuning) RESET_TUNING=1 ;;
-            --fixed-120|--no-fixed-120)
-                [ -z "$FIXED_MODE" ] || die "specify only one of --fixed-120 and --no-fixed-120"
+            --fixed-100|--no-fixed-100|--fixed-120|--no-fixed-120)
+                [ -z "$FIXED_MODE" ] || die "specify only one of --fixed-100 and --no-fixed-100"
                 FIXED_MODE=$arg ;;
             --check) CHECKING=1 ;;
         esac

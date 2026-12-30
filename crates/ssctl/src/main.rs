@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use feedback::Feedback;
 use skyline_common::{
-    Module, ModuleTuningConfig, RackRtoConfig, RedundancyConfig, Request, Response,
+    ClientRequest, Module, ModuleTuningConfig, RackRtoConfig, RedundancyConfig, Request, Response,
     RetransmitDscpConfig,
 };
 use std::fs::OpenOptions;
@@ -30,9 +30,7 @@ use style::{ColorChoice, Theme};
 struct Arguments {
     #[arg(long, default_value = "/run/skyline-speeder/speeder.sock")]
     socket: PathBuf,
-    /// Print the daemon's reply as JSON instead of the readable report.
-    /// This is the pre-0.3.0 output, byte for byte, for scripts that parse
-    /// it.
+    /// Print the reply as JSON for scripts. Fields can vary by version.
     #[arg(long, global = true)]
     json: bool,
     /// Colour and symbols: auto (a terminal, and NO_COLOR unset), always,
@@ -46,7 +44,9 @@ struct Arguments {
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum SendMode {
     Adaptive,
-    #[value(name = "fixed-120")]
+    #[value(name = "fixed-100")]
+    Fixed100,
+    #[value(name = "fixed-120", hide = true)]
     Fixed120,
 }
 
@@ -55,8 +55,8 @@ enum Command {
     Validate,
     /// Switch the send mode online and save it across restarts.
     ///
-    /// Leaves modules and tuning untouched. Fixed 120 Mb/s per connection
-    /// requires adaptive-cwnd and pacing and does not back off on congestion.
+    /// Fixed 100 Mb/s requires adaptive-cwnd and pacing. Loss compensation
+    /// defaults to a 10% loss ceiling in both modes.
     #[command(visible_alias = "set-mode")]
     Mode {
         #[arg(value_enum)]
@@ -198,11 +198,10 @@ enum Command {
         /// 0 and 1 are neutral. Otherwise the guarded pacing gain is at most 0.999.
         #[arg(long, default_value_t = 0.8, value_parser = finite)]
         guardrail_gain: f64,
-        /// Ceiling on the measured per-flow loss rate to compensate for when
-        /// inflating BDP-derived targets/pacing rate. 0.0 disables this
-        /// (inflation always exactly 1.0x).
-        #[arg(long, default_value_t = 0.10, value_parser = finite)]
-        loss_inflation_max_ratio: f64,
+        /// Loss ceiling for the active send mode. Zero disables compensation.
+        /// Defaults to 0.10 in both modes.
+        #[arg(long, value_parser = finite)]
+        loss_inflation_max_ratio: Option<f64>,
         /// Turn off the PRR-style continuous recovery-phase rate limiting
         /// (on by default, independent of --modules -- see
         /// SkylineConfig::prr_pacing_enabled). Only exercised on the M2-off
@@ -282,16 +281,15 @@ fn request(command: Command) -> Request {
     match command {
         Command::Validate => Request::Validate,
         Command::Mode { mode } => Request::SetMode {
-            fixed_120_mbps: matches!(mode, SendMode::Fixed120),
+            fixed_100_mbps: !matches!(mode, SendMode::Adaptive),
         },
         Command::Enable { modules, all_off } => Request::Enable {
             modules: if all_off { Some(Vec::new()) } else { modules },
         },
         Command::Disable { module } => Request::DisableModule { module },
-        Command::Status => Request::Status,
-        Command::Flows => Request::Flows,
         // The file is written here, from the status the reply carries.
-        Command::Snapshot { .. } => Request::Status,
+        Command::Status | Command::Snapshot { .. } => Request::Status,
+        Command::Flows => Request::Flows,
         Command::Drain { timeout } => Request::Drain { timeout_s: timeout },
         Command::SetRackRto {
             disable,
@@ -334,6 +332,7 @@ fn request(command: Command) -> Request {
             disable_prr_pacing,
             disable_auto_pacing,
         } => Request::SetModuleConfig {
+            use_fixed_loss_default: loss_inflation_max_ratio.is_none(),
             config: ModuleTuningConfig {
                 max_pacing_mbps,
                 max_cwnd_packets,
@@ -349,7 +348,7 @@ fn request(command: Command) -> Request {
                 cruise_inflight_gain,
                 cruise_pacing_gain,
                 guardrail_gain,
-                loss_inflation_max_ratio,
+                loss_inflation_max_ratio: loss_inflation_max_ratio.unwrap_or(0.10),
                 prr_pacing_enabled: !disable_prr_pacing,
                 auto_pacing_enabled: !disable_auto_pacing,
             },
@@ -378,6 +377,29 @@ fn request(command: Command) -> Request {
         },
         Command::ResetRedundancy => Request::ResetRedundancy,
     }
+}
+
+fn wire_request(command: Command) -> Result<serde_json::Value> {
+    // An explicit 100 request must fail on old daemons. Both generations
+    // understand the old key for adaptive and the legacy fixed command.
+    let legacy = matches!(
+        command,
+        Command::Mode {
+            mode: SendMode::Adaptive | SendMode::Fixed120
+        }
+    );
+    let mut wire = serde_json::to_value(ClientRequest {
+        supports_fixed_100: true,
+        request: request(command),
+    })?;
+    if legacy {
+        let fixed = wire
+            .as_object_mut()
+            .and_then(|obj| obj.remove("fixed_100_mbps"))
+            .context("encode send mode")?;
+        wire["fixed_120_mbps"] = fixed;
+    }
+    Ok(wire)
 }
 
 fn main() {
@@ -417,19 +439,25 @@ fn run(arguments: Arguments, theme: &Theme, feedback: &Feedback) -> Result<i32> 
         Command::Snapshot { path } => Some(path.clone()),
         _ => None,
     };
-    let request = request(arguments.command);
-    let wants = if snapshot.is_some() {
-        View::Action
-    } else {
-        View::of(&request)
+    let wants = match arguments.command {
+        Command::Status => View::Status,
+        Command::Flows => View::Flows,
+        _ => View::Action,
     };
-    serde_json::to_writer(&mut stream, &request)?;
+    serde_json::to_writer(&mut stream, &wire_request(arguments.command)?)?;
     stream.write_all(b"\n")?;
 
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line)?;
     let mut response: Response =
         serde_json::from_str(line.trim()).context("decode daemon response")?;
+    if !response.ok
+        && response
+            .message
+            .starts_with("decode request: missing field `fixed_120_mbps`")
+    {
+        response.message = "Fixed 100 Mb/s requires an updated daemon and BPF objects.".to_owned();
+    }
     if let Some(path) = &snapshot {
         if response.ok {
             take_snapshot(&mut response, path);
@@ -437,8 +465,7 @@ fn run(arguments: Arguments, theme: &Theme, feedback: &Feedback) -> Result<i32> 
     }
 
     if arguments.json {
-        // Unchanged from 0.2.0, deliberately: this is what install.sh, the
-        // health checks in DEPLOY.md and any monitoring built on them read.
+        // Keep the pretty-printed format that install.sh and monitoring read.
         // The sponsor line goes to stderr so stdout stays pure JSON, and
         // only to a terminal -- see `stderr_is_terminal`.
         emit(&format!("{}\n", serde_json::to_string_pretty(&response)?))?;
@@ -527,14 +554,6 @@ enum View {
 }
 
 impl View {
-    fn of(request: &Request) -> Self {
-        match request {
-            Request::Status => Self::Status,
-            Request::Flows => Self::Flows,
-            _ => Self::Action,
-        }
-    }
-
     fn render(&self, theme: &Theme, response: &Response) -> String {
         match self {
             Self::Status => view::status(theme, response),
@@ -554,16 +573,17 @@ mod tests {
 
     #[test]
     fn mode_only_sends_the_requested_switch() {
-        for (command, mode, expected) in [
-            ("mode", "fixed-120", true),
-            ("mode", "adaptive", false),
-            ("set-mode", "adaptive", false),
+        for (command, mode, key, expected) in [
+            ("mode", "fixed-100", "fixed_100_mbps", true),
+            ("mode", "fixed-120", "fixed_120_mbps", true),
+            ("mode", "adaptive", "fixed_120_mbps", false),
+            ("set-mode", "adaptive", "fixed_120_mbps", false),
         ] {
             let args = Arguments::try_parse_from(["ssctl", command, mode, "--json"]).unwrap();
             assert!(args.json);
             assert_eq!(
-                serde_json::to_value(request(args.command)).unwrap(),
-                serde_json::json!({"command": "set-mode", "fixed_120_mbps": expected})
+                wire_request(args.command).unwrap(),
+                serde_json::json!({"command": "set-mode", "supports_fixed_100": true, (key): expected})
             );
         }
         assert!(Arguments::try_parse_from(["ssctl", "mode", "off"]).is_err());
@@ -587,7 +607,8 @@ mod tests {
             enabled: true,
             generation: 2,
             modules: shipped.enabled_modules.clone(),
-            fixed_120_mbps: false,
+            fixed_100_mbps: false,
+            fixed_120_mbps: None,
             cc_cruise_guards: Some(true),
             fallback_cc: shipped.fallback_cc.clone(),
             active_flows: 0,
@@ -618,6 +639,8 @@ mod tests {
                 stats: None,
             },
             module_tuning: ModuleTuningConfig::from_config(&shipped),
+            adaptive_loss_inflation_max_ratio: None,
+            fixed_loss_inflation_max_ratio: None,
             capabilities: CapabilityReport {
                 kernel_release: "6.12.0".to_owned(),
                 btf: true,
@@ -652,7 +675,7 @@ mod tests {
             .is_some());
         let fields = wire["status"].as_object_mut().expect("status object");
         assert!(fields.remove("version").is_some());
-        assert!(fields.remove("fixed_120_mbps").is_some());
+        assert!(fields.remove("fixed_100_mbps").is_some());
         assert!(fields.remove("cc_cruise_guards").is_some());
         assert!(fields.remove("guard").is_some());
         assert!(fields.remove("uptime_s").is_some());
@@ -676,7 +699,9 @@ mod tests {
         assert!(decoded.flows.is_none());
         let decoded = decoded.status.expect("status");
         assert_eq!(decoded.version, "");
-        assert!(!decoded.fixed_120_mbps);
+        assert!(!decoded.fixed_100_mbps);
+        assert_eq!(decoded.adaptive_loss_inflation_max_ratio, None);
+        assert_eq!(decoded.fixed_loss_inflation_max_ratio, None);
         assert_eq!(decoded.cc_cruise_guards, None);
         assert_eq!(decoded.guard, GuardStatus::default());
         assert_eq!(decoded.uptime_s, 0);
@@ -795,9 +820,14 @@ mod tests {
     #[test]
     fn set_module_config_defaults_match_the_shipped_config() {
         let arguments = Arguments::parse_from(["ssctl", "set-module-config"]);
-        let Request::SetModuleConfig { config: from_cli } = request(arguments.command) else {
+        let Request::SetModuleConfig {
+            config: from_cli,
+            use_fixed_loss_default,
+        } = request(arguments.command)
+        else {
             panic!("set-module-config did not build a SetModuleConfig request");
         };
+        assert!(use_fixed_loss_default);
         for path in [
             "../../config/speeder.toml",
             "../../config/speeder-guest.toml",
@@ -806,6 +836,11 @@ mod tests {
             assert_eq!(
                 from_cli,
                 ModuleTuningConfig::from_config(&shipped),
+                "{path}"
+            );
+            assert_eq!(
+                skyline_common::default_fixed_loss_ratio(),
+                shipped.loss_classifier.fixed_loss_inflation_max_ratio,
                 "{path}"
             );
         }

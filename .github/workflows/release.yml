@@ -142,6 +142,12 @@ jobs:
           # The commit checked out, which a workflow_dispatch of an older tag
           # makes different from the commit the run was started from.
           COMMIT=$(git rev-parse HEAD)
+          # A manual run can target a tag with an older mode command.
+          if grep -q '^fixed_100_mbps =' config/speeder-guest.toml; then
+            echo 'mode=Use `sudo ssctl mode fixed-100` or `sudo ssctl mode adaptive` to switch and save the mode. Both modes default to a 10% loss ceiling.' >> "$GITHUB_OUTPUT"
+          elif grep -q 'fixed-120' crates/ssctl/src/main.rs; then
+            echo 'mode=Use `sudo ssctl mode fixed-120` or `sudo ssctl mode adaptive` to switch and save the mode.' >> "$GITHUB_OUTPUT"
+          fi
           assemble() {
             local name=$1 bin=$2 libc=$3 built_in=$4
             mkdir -p "$name"/{bin,bpf,config,packaging/openrc,infra}
@@ -302,13 +308,8 @@ jobs:
             sudo ./install.sh --prebuilt   # add --no-enable if the host was installed with it
             ```
 
-            Starting with v0.6.4, use `sudo ssctl mode fixed-120` or
-            `sudo ssctl mode adaptive` to switch and save the send mode without
-            reinstalling or restarting the service. Existing connections switch
-            at their next round boundary. Fixed mode requires `adaptive-cwnd`
-            and `pacing` and does not back off on congestion.
+            ${{ steps.assemble.outputs.mode }}
 
-            The saved mode survives a restart. Other live overrides do not.
             The installer records the previous `ssctl status` in
             `/var/log/skyline-speeder-install.log`.
 

@@ -3,7 +3,7 @@
 
 use super::{check_cc_features, open_object, Daemon};
 use anyhow::{bail, ensure, Context, Result};
-use skyline_common::{FeatureMask, Module, SkylineConfig};
+use skyline_common::{FeatureMask, SkylineConfig};
 use std::ffi::CString;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
@@ -14,14 +14,14 @@ use std::path::Path;
 impl Daemon {
     pub(super) fn set_mode(&mut self, fixed: bool) -> Result<String> {
         let mut next = self.config.clone();
-        let changed = next.fixed_120_mbps != fixed;
-        next.fixed_120_mbps = fixed;
+        let changed = next.fixed_100_mbps != fixed;
+        next.fixed_100_mbps = fixed;
         next.validate()?;
         if fixed {
             if let Some(runtime) = &self.runtime {
                 ensure!(
-                    runtime.cc_features & FeatureMask::FIXED_120_MBPS.bits() != 0,
-                    "the attached CC object does not support fixed_120_mbps"
+                    runtime.cc_features & FeatureMask::FIXED_100_MBPS.bits() != 0,
+                    "the attached CC object does not support fixed_100_mbps"
                 );
             } else {
                 // A manual edit to bpf_dir takes effect only after restart.
@@ -44,13 +44,10 @@ impl Daemon {
         .with_context(|| format!("switch send mode in {}", self.config_path.display()))?;
         self.config = next;
 
-        let name = if fixed { "fixed 120 Mb/s" } else { "adaptive" };
+        let name = if fixed { "fixed 100 Mb/s" } else { "adaptive" };
         let effect = if self.runtime.is_none() {
             "not attached"
-        } else if fixed
-            && !(self.config.enabled_modules.contains(&Module::AdaptiveCwnd)
-                && self.config.enabled_modules.contains(&Module::Pacing))
-        {
+        } else if fixed && !self.config.fixed_mode() {
             "inactive without adaptive-cwnd and pacing"
         } else if changed {
             "existing connections switch at their next round"
@@ -101,8 +98,8 @@ fn save_mode(config: &Path, fixed: bool, publish: impl FnOnce() -> Result<()>) -
     let saved = SkylineConfig::from_toml(&edited)?;
     saved.validate()?;
     ensure!(
-        saved.fixed_120_mbps == fixed,
-        "could not set fixed_120_mbps"
+        saved.fixed_100_mbps == fixed,
+        "could not set fixed_100_mbps"
     );
     if fixed {
         // The file a restart will use can differ from the attached object.
@@ -258,12 +255,12 @@ mod tests {
         let path = dir.join("config");
         let link = dir.join("active.toml");
         let text = include_str!("../../../config/speeder-guest.toml")
-            .replace("fixed_120_mbps = false", "fixed_120_mbps = true");
+            .replace("fixed_100_mbps = false", "fixed_100_mbps = true");
         fs::write(&path, &text).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         symlink(&path, &link).unwrap();
         let error = save_mode(&link, false, || {
-            assert!(!SkylineConfig::load(&link).unwrap().fixed_120_mbps);
+            assert!(!SkylineConfig::load(&link).unwrap().fixed_100_mbps);
             bail!("publish failed")
         })
         .unwrap_err();
@@ -272,7 +269,7 @@ mod tests {
         save_mode(&link, false, || Ok(())).unwrap();
         assert_eq!(
             fs::read_to_string(&link).unwrap(),
-            text.replace("fixed_120_mbps = true", "fixed_120_mbps = false")
+            text.replace("fixed_100_mbps = true", "fixed_100_mbps = false")
         );
         assert!(link.is_symlink());
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o640);
@@ -285,7 +282,7 @@ mod tests {
         let dir = crate::tests::scratch_dir("mode-edit");
         let path = dir.join("speeder.toml");
         let text = include_str!("../../../config/speeder.toml")
-            .replace("fixed_120_mbps = false", "fixed_120_mbps = true");
+            .replace("fixed_100_mbps = false", "fixed_100_mbps = true");
         fs::write(&path, &text).unwrap();
         let edit = text.replace("max_pacing_mbps = 1200", "max_pacing_mbps = 777");
         let error = save_mode(&path, false, || {

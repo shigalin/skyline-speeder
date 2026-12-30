@@ -5,7 +5,7 @@ overall architecture, the mechanism of each module, the data flow between module
 implemented.
 
 Adaptive window and pacing control remain the default. Section 6 describes
-the optional fixed 120 Mbps path.
+the optional fixed 100 Mbps path.
 
 ## 1. Design goals and orientation
 
@@ -240,11 +240,12 @@ semantics the "controlled cubic" control condition needs.
 
 ## 6. M2: adaptive cwnd
 
-**Optional fixed rate.** Only when the top-level `fixed_120_mbps` is true
+**Optional fixed rate.** Only when the top-level `fixed_100_mbps` is true
 and M2 and M4 are both enabled does the flow use the fixed-rate path.
-The selection uses bit 6 of the existing feature mask in the per-flow
+The selection uses bit 7 of the existing feature mask in the per-flow
 configuration. The sender sets pacing at
-connection setup and on each ACK. The budget is the smallest of 120 Mbps,
+connection setup and on each ACK. The budget is the smallest of 100 Mbps
+times the loss compensation factor below,
 the configured pacing cap and the socket pacing cap. Keep the initial window
 at setup within the packet caps. When smoothed RTT and MSS are available on
 an ACK, use the following window before applying the packet limits.
@@ -258,8 +259,16 @@ taking precedence. The maximum also limits a window restored after a
 spurious reduction. TCP retains its receiver window, retransmission timers
 and recovery rules. A pacing budget does not guarantee payload throughput.
 
-The fixed-rate path skips delivery-rate sampling and neither increases the
-target to compensate for loss nor decreases it on queueing, timeout, loss,
+Retransmissions are paced out of the same budget, so at loss rate p a flat
+100 Mbps delivers at most 100 × (1 − p). With M3 on, fixed mode uses
+1 / (1 − p), with p capped by `fixed_loss_inflation_max_ratio` (default 0.10).
+In whole permille that gives up to 111.1 Mbps before hard caps. Queue delay alone never removes
+the compensation. A fresh ECN CE mark sampled at a round boundary sets the factor to 1 for that round.
+Fixed mode has no delivery estimate for the gradual withdrawal in section 7.
+Compensation can therefore increase retransmissions at a congested bottleneck.
+
+The fixed-rate path skips delivery-rate sampling and never decreases the
+rate below the fixed target (or a lower hard cap) on queueing, timeout, loss,
 ACK compression or CE. RTT and loss counters, queue indications and CE
 events remain available for observation. The window can vary with RTT, MSS
 and hard limits. Each connection has an independent budget. On slower or
@@ -274,7 +283,9 @@ automatic pacing uses the initial window for the first flight when enabled
 and SRTT is available.
 
 **Model-based operation (default).** The following logic applies when the
-fixed-rate path is inactive. Changing the 17 tuning parameters leaves the
+fixed-rate path is inactive. The daemon publishes the adaptive loss ceiling
+(`loss_inflation_max_ratio`, 0.10 in the templates, zero if omitted) on that path, including when M2
+or M4 is off. Changing the 17 tuning parameters leaves the
 mode selection intact.
 
 
@@ -351,9 +362,18 @@ above ssthresh back down to ssthresh, so since 0.5.2 this branch calls it only w
 (before that, a flow whose `initial_cwnd_packets` was below the floor was pressed back to ssthresh on the first ACK
 after Loss ended).
 
-**Never cut the window because of loss**: with M2 on, `skyline_ssthresh()` simply returns the current cwnd unchanged
-and computes no reduction at all -- the most direct expression of the design principle "loss carries no congestion
-information by default". The only thing that can still restrain a flow is the guardrail below.
+**ACK stall protection.** M2 keeps `skyline_ssthresh()` unchanged on loss. In Recovery or Loss,
+observe at least one smoothed RTT with packets outstanding. Pause adaptive window growth if
+cumulative ACK progress is at most one MSS, newly delivered packets including SACKs are at
+most `max(1, packets_out / 16)`, and at least two retransmissions outnumber those deliveries.
+Progress beyond either threshold or leaving recovery clears the pause. The check runs on ACKs
+and cannot retransmit or wake a silent connection.
+
+During a stall, M2 limits the window to the larger of its pre-update value and the configured
+minimum. M4 caps pacing at the bandwidth estimate (or its handoff reference), subject to the
+pacing floor. These limits never raise a lower model target or override hard caps.
+Fixed mode and the M2-off path bypass this check. The observation in TCP's per-socket
+`icsk_ca_priv` resets when the flow adopts a new configuration.
 
 **Queue-delay/ECN guardrail**. Each round with M2 on, `flow->queue_clamped` is nonzero if queueing exceeds the
 threshold or a fresh ECN CE mark appears. The baseline gain then becomes `guardrail_gain`. Before any CRUISE
@@ -585,7 +605,7 @@ compensation factor. This lets steady losses below 8‰ accumulate from zero.
 **Compensation factor**:
 
 ```
-p = min(round(loss_rate_ppm / 1000), loss_inflation_max_ratio converted to permille, 500‰ cap)
+p = min(round(loss_rate_ppm / 1000), active loss ceiling in permille, 500‰ cap)
 full factor = 1000 × 1000 / (1000 - p)   # 1/(1-p) in permille
 remaining factor = full factor - floor((full factor - 1000) × steps / 16)
 ```
@@ -597,13 +617,12 @@ count to zero if the round's peak is below 95% of **either** the estimate at the
 estimate, or if the estimate grows by more than 5%. The comparison precedes any early cut to an old peak.
 With `bw_window_rtts = 1`, **any** drop below the opening estimate resets the count. The updated estimate may
 already equal the lower sample, and there is no older peak to prevent several small declines from adding up.
-Unmeasured rounds leave the count alone. STARTUP and flows with M2 off use zero steps.
+Withdrawal applies to the adaptive window and unguarded pacing. Unmeasured rounds leave the count alone. STARTUP and flows with M2 off use zero steps.
 
-With M3 off or `loss_inflation_max_ratio=0.0` the compensation factor is always 1.0 (no effect at all). The 500‰ cap
-(compensation up to at most 2.0 times) is a safety valve against over-compensating at extreme measured loss rates.
-The factor is consumed by both M2's cwnd target computation and M4's pacing computation. On pacing it is applied
-before the guardrail clamp and is replaced entirely when the guardrail fires (the guardrail has the final veto); on
-the cwnd target the remaining factor multiplies after the guardrail gain and may be 1.0 (section 6).
+The adaptive ceiling is `loss_inflation_max_ratio`. Fixed mode uses
+`fixed_loss_inflation_max_ratio` and zero withdrawal steps. With M3 off or
+the selected ceiling at zero the factor is 1.0. The 500‰ cap limits the
+multiplier to 2.0. Section 6 describes when each path applies the factor.
 
 ## 8. M4: Pacing
 
@@ -742,7 +761,7 @@ The ACK that adopts a new configuration can itself report CE. Before resetting t
 the sender checks for marks since the previous guardrail decision. M2 processes any pending
 mark on that ACK under the new settings, once, even though the reset starts a fresh delivery
 round. With M2 disabled, the sender keeps the CE counter current so re-enabling M2 cannot
-replay old marks. Fixed-rate mode still records signals without changing its target.
+replay old marks. Fixed mode pauses loss compensation for a fresh CE mark and keeps it during queueing alone.
 
 When a connection adopts new settings with M4 enabled in adaptive mode, the new pacing and
 socket caps apply immediately. The old CRUISE allowance expires at the switch, even when

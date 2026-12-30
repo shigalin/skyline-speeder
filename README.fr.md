@@ -30,7 +30,7 @@ Il remplace le contrôle de congestion du serveur par `skyline_cc`, qui repose s
 
 - **Mesurer, puis envoyer :** la fenêtre suit le produit bande passante mesurée × RTT de base ; un paquet perdu ne la réduit jamais.
 - **Compenser et lisser :** le débit est majoré en fonction du taux de pertes mesuré, dans la limite d'un plafond, et `fq` espace régulièrement les paquets émis.
-- **Un seul frein :** l'émission ne ralentit qu'en cas de hausse du délai de file d'attente ou de marquage ECN.
+- **Protection adaptative.** Une file d’attente qui s’allonge ou des marques ECN peuvent ralentir l’envoi. Si les retransmissions se répètent et que les ACK progressent peu, le débit et la croissance de la fenêtre sont aussi limités.
 - **Priorité aux réponses courtes :** la poignée de main et les 64 premiers Kio de chaque connexion sont envoyés deux fois, à 10 ms d'intervalle ; un paquet perdu ne coûte alors que quelques millisecondes, au lieu d'une attente du temporisateur de retransmission.
 
 > [!IMPORTANT]
@@ -78,20 +78,20 @@ sudo ./install.sh --check      # vérifications préalables uniquement, aucune m
 sudo ./install.sh              # la version publiée (compilée sur place seulement si elle ne peut pas tourner)
 sudo ./install.sh --source     # compiler cette arborescence depuis les sources
 sudo ./install.sh --release v0.6.4   # exactement cette version publiée, sinon abandon
-sudo ./install.sh --source --fixed-120     # activer 120 Mbit/s par connexion
-sudo ./install.sh --source --no-fixed-120  # rétablir le mode adaptatif
-sudo ./install.sh --reset-tuning     # installer ou mettre à niveau avec les 17 valeurs par défaut de la version cible
+sudo ./install.sh --source --fixed-100     # activer 100 Mbit/s par connexion
+sudo ./install.sh --source --no-fixed-100  # rétablir le mode adaptatif
+sudo ./install.sh --reset-tuning     # installer ou mettre à niveau avec les valeurs par défaut de la version cible
 sudo ./install.sh --uninstall --restore-pre-install   # désinstaller et restaurer le contrôle de congestion et la qdisc d'avant l'installation
 ```
 
-Le mode adaptatif est actif par défaut. Avec `adaptive-cwnd` et `pacing`, `--fixed-120` vise 120 Mbit/s par connexion sans estimer la bande passante ni ralentir automatiquement, même en cas de marquage ECN CE. Les plafonds restent en vigueur. Les mises à jour conservent ce choix. Vérifiez le mode avec `ssctl status`.
+Le mode adaptatif est actif par défaut. Avec `adaptive-cwnd` et `pacing`, `--fixed-100` vise 100 Mbit/s par connexion. En mode fixe, `loss-classifier` continue à compenser les pertes malgré la file d’attente. Une nouvelle marque ECN CE suspend la compensation pour un tour. Par défaut, les deux modes compensent jusqu’à 10 % de pertes. Avec ce réglage, le débit cible en mode fixe peut atteindre 111,1 Mbit/s. Les plafonds restent en vigueur. Les mises à jour conservent ce choix. Vérifiez le mode avec `ssctl status`.
 
-Pour mettre à jour, relancez l'installateur : il draine les flux en cours pendant 60 secondes au maximum, puis rattache `skyline_cc`. Une nouvelle installation utilise `cruise_pacing_gain = 1.10`. La mise à niveau conserve vos réglages par défaut. Avec `--reset-tuning`, l’installateur sauvegarde le fichier avant toute modification des 17 réglages et applique les valeurs par défaut de la version cible.
+Pour mettre à jour, relancez l'installateur : il draine les flux en cours pendant 60 secondes au maximum, puis rattache `skyline_cc`. Une nouvelle installation utilise `cruise_pacing_gain = 1.10`. La mise à niveau conserve vos réglages par défaut. Avec `--reset-tuning`, l’installateur sauvegarde le fichier avant toute modification des réglages et applique les valeurs par défaut de la version cible.
 
 **Au quotidien :**
 
 ```bash
-sudo ssctl mode fixed-120                       # fixer et enregistrer 120 Mbit/s par connexion
+sudo ssctl mode fixed-100                       # fixer et enregistrer 100 Mbit/s par connexion
 sudo ssctl mode adaptive                        # rétablir et enregistrer le mode adaptatif
 sudo ssctl drain                                # détachement en douceur : les nouvelles connexions passent sur fallback_cc
 sudo ssctl enable                               # rattacher

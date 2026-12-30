@@ -7,8 +7,8 @@ prr_pacing_enabled = true
 # See config/speeder.toml's comment: kernel-equivalent pacing-rate ceiling used
 # when M4 is off, same independent-switch shape as prr_pacing_enabled.
 auto_pacing_enabled = true
-# Opt-in 120 Mbps per connection without automatic backoff. Requires M2 and M4.
-fixed_120_mbps = false
+# Opt-in 100 Mbps per connection without automatic backoff. Requires M2 and M4.
+fixed_100_mbps = false
 # See config/speeder.toml's comment: what new connections get while
 # skyline_cc is detached. install.sh sets it to the algorithm the host boots
 # into, and again on later runs unless it was set by hand.
@@ -48,8 +48,9 @@ cruise_pacing_gain = 1.10
 guardrail_gain = 0.8
 
 [loss_classifier]
-# See config/speeder.toml's comment: single loss-rate compensation factor.
+# Loss ceilings for the adaptive and fixed send paths, respectively.
 loss_inflation_max_ratio = 0.10
+fixed_loss_inflation_max_ratio = 0.10
 
 # [rack_tuning] must stay commented out in its entirety: on this guest the
 # experiment matrix (infra/apply-guest-profile.sh) sets tcp_recovery,

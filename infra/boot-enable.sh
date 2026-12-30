@@ -28,7 +28,14 @@
 # failed, and the host stayed on fallback_cc.
 set -eu
 
-SOCKET=${SKYLINE_SOCKET:-/run/skyline-speeder/speeder.sock}
+# Follow install.sh's socket_path lookup unless the service overrides it.
+CONFIG=${SKYLINE_CONFIG:-/etc/skyline-speeder/speeder.toml}
+SOCKET=${SKYLINE_SOCKET:-$(awk '
+    sub(/^[[:space:]]*socket_path[[:space:]]*=[[:space:]]*/, "") {
+        if (match($0, /^("[^"]*"|\047[^\047]*\047)/)) print substr($0, 2, RLENGTH - 2)
+        exit
+    }' "$CONFIG" 2>/dev/null || true)}
+SOCKET=${SOCKET:-/run/skyline-speeder/speeder.sock}
 TIMEOUT=${SKYLINE_SOCKET_TIMEOUT:-60}
 DEADLINE=$(( $(date +%s) + TIMEOUT ))
 

@@ -26,7 +26,12 @@
 # SKYLINE_FALLBACK_CC still overrides it; cubic only when neither names one.
 set -u
 CONFIG=${SKYLINE_CONFIG:-/etc/skyline-speeder/speeder.toml}
-SOCKET=${SKYLINE_SOCKET:-/run/skyline-speeder/speeder.sock}
+SOCKET=${SKYLINE_SOCKET:-$(awk '
+    sub(/^[[:space:]]*socket_path[[:space:]]*=[[:space:]]*/, "") {
+        if (match($0, /^("[^"]*"|\047[^\047]*\047)/)) print substr($0, 2, RLENGTH - 2)
+        exit
+    }' "$CONFIG" 2>/dev/null || true)}
+SOCKET=${SOCKET:-/run/skyline-speeder/speeder.sock}
 FALLBACK=${SKYLINE_FALLBACK_CC:-$(sed -n -e '/^\[/q' \
     -e "s/^fallback_cc[[:space:]]*=[[:space:]]*[\"']\([A-Za-z0-9_-]*\)[\"'].*/\1/p" "$CONFIG" 2>/dev/null)}
 FALLBACK=${FALLBACK:-cubic}

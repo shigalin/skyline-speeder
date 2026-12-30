@@ -21,13 +21,13 @@
 #   sudo ./install.sh                  # install the published release; a host that
 #                                      # cannot run it builds from source instead
 #   sudo ./install.sh --source         # build this source tree on this host
-#   sudo ./install.sh --fixed-120      # opt in to fixed 120 Mbps per TCP connection
-#   sudo ./install.sh --no-fixed-120   # restore the default adaptive mode
+#   sudo ./install.sh --fixed-100      # opt in to fixed 100 Mbps per TCP connection
+#   sudo ./install.sh --no-fixed-100   # restore the default adaptive mode
 #   sudo ./install.sh --prebuilt       # the published release, never a build: fails
 #                                      # on a host that cannot run it
 #   sudo ./install.sh --release <tag>  # --prebuilt, pinned to that release
 #   sudo ./install.sh --reset-tuning   # install or upgrade with the target version's
-#                                      # 17 tuning defaults, backing up changed config
+#                                      # tuning defaults, backing up changed config
 #   sudo ./install.sh --check          # preflight only, change nothing
 #   sudo ./install.sh --no-enable      # install, but attach nothing that was not attached
 #   sudo ./install.sh --verbose        # show every command's output (or SKYLINE_VERBOSE=1)
@@ -122,7 +122,8 @@ KVER="$(uname -r)"
 MODE=install
 ENABLE=1
 RESET_TUNING=0
-FIXED_120=
+FIXED_MODE=
+FIXED_KEY=
 UNINSTALLING=0
 TUNING_BACKUP=
 SOURCE=auto           # auto | build | prebuilt; auto is resolved below
@@ -1520,8 +1521,8 @@ round_plan() {
     fi
 }
 
-# Copy only the fields in ModuleTuningConfig. Read their values from the
-# selected artifact (or source template), never from the installed ssctl.
+# Copy 18 saved settings including both loss ceilings (17 on older targets).
+# Read them from the selected artifact or source template, never from the installed ssctl.
 # Keep the rest of the file, including comments and optional host settings.
 # A prebuilt install cannot assume Python or a TOML editor is present.
 reset_tuning() {
@@ -1529,7 +1530,8 @@ reset_tuning() {
         function tunable(key) {
             return key ~ /^(prr_pacing_enabled|auto_pacing_enabled|max_pacing_mbps|max_cwnd_packets|max_queue_delay_ms|max_queue_delay_ratio|initial_cwnd_packets|min_cwnd_packets)$/ ||
                    key ~ /^adaptive_cwnd\.(min_rtt_window_s|bw_window_rtts|startup_plateau_rtts|startup_growth_ratio|startup_gain|cruise_inflight_gain|cruise_pacing_gain|guardrail_gain)$/ ||
-                   key == "loss_classifier.loss_inflation_max_ratio"
+                   key == "loss_classifier.loss_inflation_max_ratio" ||
+                   key == "loss_classifier.fixed_loss_inflation_max_ratio"
         }
         FNR == 1 {
             section = ""
@@ -1552,6 +1554,7 @@ reset_tuning() {
             gsub(/[[:space:]"\047]/, "", key)
             key = section key
             if (key == "adaptive_cwnd" || key == "loss_classifier") { bad = 1; exit }
+            if (!installed && key == "fixed_100_mbps") fixed100 = 1
             if (!tunable(key)) next
             rhs = substr($0, eq + 1)
             if (rhs !~ /^[[:space:]]*[[:alnum:]_+.-]+[[:space:]]*(#.*)?$/) { bad = 1; exit }
@@ -1566,7 +1569,9 @@ reset_tuning() {
             }
         }
         END {
-            if (bad || count != 17 || !n) exit 1
+            # Older targets only have the adaptive ceiling.
+            if (bad || count != 17 + fixed100 || !n) exit 1
+            if (fixed100 != ("loss_classifier.fixed_loss_inflation_max_ratio" in defaults)) exit 1
             # Older configurations may omit fields that used to be optional.
             for (i = 1; i <= count; i++) {
                 key = keys[i]
@@ -1587,10 +1592,10 @@ reset_tuning() {
         }' "$1" installed=1 "$2"
 }
 
-# This top-level switch is independent of the 17 tuning fields. Older
+# This top-level switch is independent of the tuning fields. Older
 # installations have no key. Preserve other settings and inline comments.
-set_fixed_120() {
-    LC_ALL=C awk -v value="$1" '
+set_fixed_mode() {
+    LC_ALL=C awk -v value="$1" -v key="${3:-fixed_100_mbps}" '
         # Keep a UTF-8 BOM ahead of any inserted key.
         NR == 1 && sub(/^\357\273\277/, "") { bom = "\357\273\277" }
         { lines[NR] = $0 }
@@ -1607,7 +1612,7 @@ set_fixed_120() {
                 gsub(sprintf("\\\\(u00|U000000)%02X", i), c)
             }
         }
-        !table && /^[[:space:]]*(fixed_120_mbps|"fixed_120_mbps"|\047fixed_120_mbps\047)[[:space:]]*=/ {
+        !table && /^[[:space:]]*(fixed_1[02]0_mbps|"fixed_1[02]0_mbps"|\047fixed_1[02]0_mbps\047)[[:space:]]*=/ {
             if (seen++ || !match($0, /=[[:space:]]*(true|false)[[:space:]]*(#.*)?$/)) {
                 bad = 1; exit
             }
@@ -1616,7 +1621,7 @@ set_fixed_120() {
         END {
             if (bad || !NR) exit 1
             printf "%s", bom
-            if (!seen) print "fixed_120_mbps = " value
+            if (!seen) print key " = " value
             for (i = 1; i <= NR; i++) print lines[i]
         }' "$2"
 }
@@ -1657,7 +1662,7 @@ install_verified_config() {
         STAGED_CFG=$(mktemp "$dest.XXXXXX") || die "cannot stage $CFG"
         cp -p "$dest" "$STAGED_CFG" && cat "$VERIFY_FROM" >"$STAGED_CFG" \
             || die "cannot stage the verified configuration for $CFG"
-        if [ "$RESET_TUNING" -eq 1 ] || [ -n "$FIXED_120" ]; then
+        if [ "$RESET_TUNING" -eq 1 ] || [ -n "$FIXED_MODE" ]; then
             STAGED_BACKUP=$(mktemp "$dest.bak.XXXXXX") || die "cannot back up $CFG"
             cat "$WORK/original.toml" >"$STAGED_BACKUP" || die "cannot back up $CFG"
         fi
@@ -1732,6 +1737,17 @@ classify_guard() {
     esac
 }
 
+# The upgrade snapshot needs the configured socket before the restart.
+configured_socket() {
+    local path
+    path=$(awk '
+        sub(/^[[:space:]]*socket_path[[:space:]]*=[[:space:]]*/, "") {
+            if (match($0, /^("[^"]*"|\047[^\047]*\047)/)) print substr($0, 2, RLENGTH - 2)
+            exit
+        }' "$CFG" 2>/dev/null || true)
+    printf '%s' "${path:-/run/skyline-speeder/speeder.sock}"
+}
+
 # ssctl 0.3.0 and newer print a readable report by default and keep the JSON
 # this script parses behind --json. An older ssctl -- the one already on the
 # host during an upgrade -- does not know the flag, exits with a usage error
@@ -1740,12 +1756,13 @@ classify_guard() {
 # object. Trying the new form first means a host that has both never pays for
 # the old one.
 ssctl_status_json() {
-    local out
-    out=$(timeout 10 /usr/local/bin/ssctl status --json 2>>"$LOG" || true)
+    local out socket
+    socket=$(configured_socket)
+    out=$(timeout 10 /usr/local/bin/ssctl --socket "$socket" status --json 2>>"$LOG" || true)
     case "$out" in
         '{'*) printf '%s' "$out"; return 0 ;;
     esac
-    timeout 10 /usr/local/bin/ssctl status 2>>"$LOG" || true
+    timeout 10 /usr/local/bin/ssctl --socket "$socket" status 2>>"$LOG" || true
 }
 
 read_status() {
@@ -2758,9 +2775,10 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --check) MODE=check; shift ;;
         --reset-tuning) RESET_TUNING=1; shift ;;
-        --fixed-120|--no-fixed-120)
-            [ -z "$FIXED_120" ] || die "specify only one of --fixed-120 and --no-fixed-120"
-            if [ "$1" = --fixed-120 ]; then FIXED_120=true; else FIXED_120=false; fi
+        --fixed-100|--no-fixed-100|--fixed-120|--no-fixed-120)
+            [ -z "$FIXED_MODE" ] || die "specify only one of --fixed-100 and --no-fixed-100"
+            FIXED_KEY="fixed_${1##*-}_mbps"
+            case "$1" in --fixed-*) FIXED_MODE=true ;; *) FIXED_MODE=false ;; esac
             shift ;;
         --no-enable) ENABLE=0; shift ;;
         --uninstall) MODE=uninstall; UNINSTALLING=1; shift ;;
@@ -2787,8 +2805,8 @@ done
 if [ "$RESET_TUNING" -eq 1 ] && [ "$UNINSTALLING" -eq 1 ]; then
     die "--reset-tuning cannot be combined with --uninstall"
 fi
-if [ -n "$FIXED_120" ] && [ "$UNINSTALLING" -eq 1 ]; then
-    die "--fixed-120 and --no-fixed-120 cannot be combined with --uninstall"
+if [ -n "$FIXED_MODE" ] && [ "$UNINSTALLING" -eq 1 ]; then
+    die "--fixed-100 and --no-fixed-100 cannot be combined with --uninstall"
 fi
 
 # Both go into the release API's URL, and curl resolves a ../ in it: a tag of
@@ -2865,8 +2883,7 @@ if [ "$MODE" = uninstall ]; then
     # svc_remove runs next; draining here as well waited twice, over SSH 120 s
     # for "up to 60s". Without it, ssctl itself, at the configured socket, with
     # an outer bound in case the daemon does not answer.
-    SOCKET=$(awk -F'"' '/^socket_path[[:space:]]*=/ { print $2; exit }' "$CFG" 2>/dev/null || true)
-    SOCKET=${SOCKET:-/run/skyline-speeder/speeder.sock}
+    SOCKET=$(configured_socket)
     if svc_active skyline-speeder-enable; then
         info "draining active flows (up to 60s, as skyline-speeder-enable$SVC_SUFFIX stops)"
     elif [ -S "$SOCKET" ] && [ -x /usr/local/bin/ssctl ]; then
@@ -3634,17 +3651,17 @@ if [ "$MODE" = check ]; then
             reset_tuning "$TEMPLATE" "$PREVIEW_CFG" >/dev/null \
                 || die "cannot safely reset tuning in $CFG from the source template"
         fi
-        info "would use the target version's 17 tuning defaults and back up $CFG if changed"
+        info "would use the target version's tuning defaults and back up $CFG if changed"
     elif [ "$SOURCE" = build ] && [ -n "$REPO_ROOT" ]; then
         round_plan "$REPO_ROOT/config/speeder-guest.toml" "$CFG"
     elif [ -e "$CFG" ]; then
         info "bw_window_rtts / startup_plateau_rtts in $CFG may change when the target template is available (6/5 <-> 12/10, 10/3 <-> 20/6)"
     fi
-    if [ -n "$FIXED_120" ]; then
+    if [ -n "$FIXED_MODE" ]; then
         if [ -e "$CFG" ]; then
-            set_fixed_120 "$FIXED_120" "$CFG" >/dev/null || die "cannot safely change fixed_120_mbps in $CFG"
+            set_fixed_mode "$FIXED_MODE" "$CFG" "$FIXED_KEY" >/dev/null || die "cannot safely change the send mode in $CFG"
         fi
-        info "would set fixed_120_mbps = $FIXED_120 with a supporting build and back up $CFG if changed"
+        info "would set fixed mode to $FIXED_MODE with a supporting build and back up $CFG if changed"
     fi
     check_bpf_targets
     info "preflight complete"
@@ -4149,7 +4166,7 @@ elif [ "$CFG_FRESH" -eq 1 ]; then
     # require the same complete set of defaults as on an upgrade.
     if [ "$RESET_TUNING" -eq 1 ]; then
         reset_tuning "$TEMPLATE" "$TEMPLATE" >/dev/null \
-            || die "cannot read all 17 tuning defaults from the selected template"
+            || die "cannot read all tuning defaults from the selected template"
     fi
     # Both paths share the test bed's template. Replace its send-buffer
     # opt-out and the comment above it before validation. Older artifacts
@@ -4180,15 +4197,22 @@ done
 # objects. Let the new daemon resolve and verify them before replacing files.
 # Older releases only understand a single path.
 if "$STAGED_DAEMON" --help 2>/dev/null | grep -F -- '--staged-bpf-dir' >/dev/null; then
-    if [ -n "$FIXED_120" ]; then
+    if [ -n "$FIXED_MODE" ]; then
+        # A 120 alias follows the selected build. Never silently turn a 100
+        # request into 120 when installing an older release.
+        if grep -Eq '^fixed_100_mbps[[:space:]]*=' "$TEMPLATE"; then
+            FIXED_KEY=fixed_100_mbps
+        elif [ "$FIXED_KEY" != fixed_120_mbps ] || ! grep -Eq '^fixed_120_mbps[[:space:]]*=' "$TEMPLATE"; then
+            die "the selected build does not support $FIXED_KEY. Use --source with a supporting tree."
+        fi
         if [ "$VERIFY_FROM" = "$CFG" ]; then VERIFY_FROM=$WORK/original.toml; fi
-        set_fixed_120 "$FIXED_120" "$VERIFY_FROM" >"$WORK/mode.toml" \
-            || die "cannot safely change fixed_120_mbps in $VERIFY_FROM"
+        set_fixed_mode "$FIXED_MODE" "$VERIFY_FROM" "$FIXED_KEY" >"$WORK/mode.toml" \
+            || die "cannot safely change the send mode in $VERIFY_FROM"
         VERIFY_FROM=$WORK/mode.toml
     fi
     VERIFY_ARGS=(--config "$VERIFY_FROM" --staged-bpf-dir "$NEW_BPF")
 else
-    [ -z "$FIXED_120" ] || die "the selected build does not support --fixed-120. Use --source with a supporting tree."
+    [ -z "$FIXED_MODE" ] || die "the selected build does not support fixed mode. Use --source with a supporting tree."
     awk -v dir="$NEW_BPF" '
         /^[[:space:]]*bpf_dir[[:space:]]*=/ { print "bpf_dir = \"" dir "\""; n++; next }
         { print }
@@ -4218,8 +4242,8 @@ if [ "$VERIFY_FROM" != "$CFG" ]; then
         install -m 0644 "$VERIFY_FROM" "$CFG"
     fi
 fi
-if [ -n "$FIXED_120" ]; then
-    ok "verified fixed_120_mbps = $FIXED_120 in $CFG"
+if [ -n "$FIXED_MODE" ]; then
+    ok "verified fixed mode = $FIXED_MODE in $CFG"
 fi
 if [ -n "$ROUND_RECORD" ]; then
     if STAGED_CFG=$(mktemp "$ROUNDS_REC.XXXXXX") && printf '%s\n' "$ROUND_RECORD" >"$STAGED_CFG" \
@@ -4372,8 +4396,12 @@ elif ! grep -q '^PRE_INSTALL_ROOT_QDISC=' "$STATE"; then
     fi
 fi
 
-SOCKET=$(awk -F'"' '/^socket_path[[:space:]]*=/ { print $2; exit }' "$CFG" 2>/dev/null || true)
-SOCKET=${SOCKET:-/run/skyline-speeder/speeder.sock}
+SOCKET=$(configured_socket)
+# For copyable commands only. Pass the socket as a separate argument when running ssctl.
+SSCTL_CMD="${SUDO}ssctl"
+if [ "$SOCKET" != /run/skyline-speeder/speeder.sock ]; then
+    printf -v SSCTL_CMD '%s --socket %q' "$SSCTL_CMD" "$SOCKET"
+fi
 
 # skyline-speederd.service has no readiness notification: `systemctl start`
 # returns once the process exists, not once the control socket does. Neither
@@ -4415,7 +4443,7 @@ if [ "$UPGRADE" -eq 1 ]; then
         # deliberately never does). Over SSH the wait always runs out -- the
         # session is one of the flows -- and that error is harmless; the
         # outer timeout only bounds an old daemon that does not answer.
-        run timeout 75 /usr/local/bin/ssctl drain --timeout 60 \
+        run timeout 75 /usr/local/bin/ssctl --socket "$SOCKET" drain --timeout 60 \
             || log "drain ended with an error (over SSH a timeout is expected; fallback_cc was written first)"
     fi
     svc_run enable skyline-speederd || die "enabling skyline-speederd$SVC_SUFFIX failed"
@@ -4450,11 +4478,11 @@ fi
 if [ "$BARE_ATTACHED" -eq 1 ] && [ "$ENABLE" -eq 0 ]; then
     # Leave the host as it was: attached by hand, and so, like before, not
     # at the next boot. (With the enable unit, the step below attaches.)
-    if run /usr/local/bin/ssctl enable; then
+    if run /usr/local/bin/ssctl --socket "$SOCKET" enable; then
         REATTACHED=1
         ok "skyline_cc attached again, as it was before the upgrade"
     else
-        warn "attaching skyline_cc again after the upgrade failed; run: ${SUDO}ssctl enable"
+        warn "attaching skyline_cc again after the upgrade failed; run: $SSCTL_CMD enable"
     fi
 fi
 read_status
@@ -4480,7 +4508,21 @@ if [ "$HAD_BINARY" -eq 1 ]; then
 fi
 
 # ssctl mode saves its choice in speeder.toml.
-RESTART_ROW="unsaved ssctl settings did not carry over (old status in the log)"
+RESTART_ROW="unsaved ssctl settings did not carry over"
+if [ "$UPGRADE" -eq 1 ]; then
+    if [ "$(status_value ok "$OLD_STATUS")" = true ]; then
+        RESTART_ROW+=" (old status in the log)"
+    else
+        RESTART_ROW+=" (old status unavailable)"
+    fi
+fi
+
+# fixed_120_mbps = true stays in the file and selects 100 Mb/s from here on, so
+# only the two daemons' replies show that the rate changed.
+if [ "$(status_value fixed_120_mbps "$OLD_STATUS")" = true ] \
+    && [ "$(status_value fixed_100_mbps)" = true ]; then
+    warn "fixed mode now targets 100 Mb/s per connection, plus loss compensation if enabled. It was 120 Mb/s before this upgrade. To use adaptive mode instead: $SSCTL_CMD mode adaptive"
+fi
 
 # --- 10. summary helpers ----------------------------------------------------
 row() { printf '     %-19s %s\n' "$1" "$2" >&3; }
@@ -4569,13 +4611,13 @@ if [ "$ENABLE" -eq 0 ]; then
     [ -z "$TUNING_BACKUP" ] || row "config backup" "$TUNING_BACKUP"
     printf '\n' >&3
     if [ -z "$STATUS_JSON" ]; then
-        printf '     Check: %sssctl status; %s\n' "$SUDO" "$LOGS_CMD" >&3
+        printf '     Check: %s status; %s\n' "$SSCTL_CMD" "$LOGS_CMD" >&3
     elif [ "$NOW_ENABLED" = true ] && [ "$UNIT_ON" -eq 1 ]; then
         printf '     To detach it: %s\n' "$DETACH_CMD" >&3
     elif [ "$NOW_ENABLED" = true ]; then
         printf '     Like before, it is not attached again after a reboot. To attach it at\n' >&3
         printf '     every boot:  %s\n' "$BOOT_CMD" >&3
-        printf '     To detach:   %sssctl drain --timeout 60\n' "$SUDO" >&3
+        printf '     To detach:   %s drain --timeout 60\n' "$SSCTL_CMD" >&3
     elif [ "$NOW_CC" = skyline_cc ]; then
         # The state BARE_ATTACHED prevents, reached some other way (say, the
         # daemon was killed out of band): the default names a skyline_cc that
@@ -4586,9 +4628,9 @@ if [ "$ENABLE" -eq 0 ]; then
             printf '     Attach this build:  %s\n' "$ATTACH_CMD" >&3
             printf '     or detach it:       %s\n' "$DETACH_CMD" >&3
         else
-            printf '     Attach this build:  %sssctl enable   (and at every boot:\n' "$SUDO" >&3
+            printf '     Attach this build:  %s enable   (and at every boot:\n' "$SSCTL_CMD" >&3
             printf '                         %s)\n' "$ATTACH_CMD" >&3
-            printf '     or detach it:       %sssctl drain --timeout 60\n' "$SUDO" >&3
+            printf '     or detach it:       %s drain --timeout 60\n' "$SSCTL_CMD" >&3
         fi
     else
         printf '     New connections use %s. Attach skyline_cc now and at every boot' "$NOW_CC" >&3
@@ -4647,7 +4689,7 @@ if [ -n "$ATTACH_PROBLEM" ]; then
     STEP_RAN=1
     svc_hint logs skyline-speeder-enable
     die "skyline_cc is not attached: $ATTACH_PROBLEM.
-   Attach it by hand:  ${SUDO}ssctl enable
+   Attach it by hand:  $SSCTL_CMD enable
    Why it failed:      $REPLY"
 fi
 ok "active congestion control: $ACTIVE"
@@ -4684,7 +4726,7 @@ ok "default qdisc: $AFTER_DQ; ${DEV:-no egress interface} root qdisc: ${AFTER_RO
 # was left alone -- with the default qdisc added to the first.
 QDISC_ROWS=()
 if [ "$HAS_GUARD" -eq 1 ] && [ "$GUARD_QDISC" != false ] && [ "$AFTER_DQ" != fq ]; then
-    warn "net.core.default_qdisc is $AFTER_DQ, not fq. See DRIFT GUARD in: ${SUDO}ssctl status"
+    warn "net.core.default_qdisc is $AFTER_DQ, not fq. See DRIFT GUARD in: $SSCTL_CMD status"
 fi
 for i in "${!AFTER_DEVS[@]}"; do
     d=${AFTER_DEVS[i]} now=${AFTER_ROOTS[i]}
@@ -4702,7 +4744,7 @@ for i in "${!AFTER_DEVS[@]}"; do
                     text="$now on $label ($shaping: it shapes, so it was left alone)"
                 elif qdisc_replaceable "$now"; then
                     text="$now on $label (not replaced)"
-                    warn "$label root qdisc is still $now, not fq. See \"last error\" under DRIFT GUARD in: ${SUDO}ssctl status"
+                    warn "$label root qdisc is still $now, not fq. See \"last error\" under DRIFT GUARD in: $SSCTL_CMD status"
                 else
                     text="$now on $label (looks built on purpose, so it was left alone)"
                 fi ;;
@@ -4850,13 +4892,13 @@ svc_hint restart skyline-speederd
 RESTART_CMD=$REPLY
 
 printf '\n %sEveryday commands%s\n' "$BLD" "$RST" >&3
-guide_row "${SUDO}ssctl status" "$STATUS_WHAT"
-guide_row "${SUDO}ssctl flows" "the accelerated connections, the coefficients" \
+guide_row "$SSCTL_CMD status" "$STATUS_WHAT"
+guide_row "$SSCTL_CMD flows" "the accelerated connections, the coefficients" \
     "in force on them, and what the algorithm did" \
     "(--json on either one for the raw reply)"
-guide_row "${SUDO}ssctl drain --timeout 60" "graceful detach: new connections use ${FALLBACK:-cubic};" \
+guide_row "$SSCTL_CMD drain --timeout 60" "graceful detach: new connections use ${FALLBACK:-cubic};" \
     "over SSH it ends in a harmless timeout error"
-guide_row "${SUDO}ssctl enable" "attach again after a drain"
+guide_row "$SSCTL_CMD enable" "attach again after a drain"
 guide_row "$RESTART_CMD" "apply speeder.toml edits (drains, re-attaches)"
 cat >&3 <<EOF
 
@@ -4864,9 +4906,17 @@ cat >&3 <<EOF
    The shipped values are already tuned; most hosts need no change. The guide
    has four ready-made presets. The knobs worth knowing, with current values:
 EOF
-if [ "$(status_value fixed_120_mbps)" = true ]; then
-    printf '   Fixed 120 Mb/s configured. Requires adaptive-cwnd and pacing. Check with %sssctl status.\n' "$SUDO" >&3
-    printf '   Use --no-fixed-120 on install or upgrade to restore adaptive mode.\n' >&3
+if [ "$(status_value fixed_100_mbps)" = true ]; then
+    printf '   Fixed 100 Mb/s configured. Requires adaptive-cwnd and pacing. Check with %s status.\n' "$SSCTL_CMD" >&3
+    printf '   Use --no-fixed-100 on install or upgrade to restore adaptive mode.\n' >&3
+    if [ "$(status_value enabled)" = true ] &&
+       [[ "$STATUS_JSON" == *'"adaptive-cwnd"'* && "$STATUS_JSON" == *'"pacing"'* ]]; then
+        knob --loss-inflation-max-ratio loss_inflation_max_ratio "fixed-mode default 0.10, up to +11.1%"
+    else
+        printf '   Fixed pacing is inactive. Check attachment and modules with %s status.\n' "$SSCTL_CMD" >&3
+    fi
+elif [ "$(status_value fixed_120_mbps)" = true ]; then
+    printf '   Legacy fixed 120 Mb/s configured. Check with %s status.\n' "$SSCTL_CMD" >&3
 else
     if [ "$(status_value cc_cruise_guards)" = false ]; then
         printf '   Current CRUISE safeguards unconfirmed. Check the loaded object in runtime.bpf_dir.\n' >&3
@@ -4878,11 +4928,11 @@ else
 fi
 knob --max-pacing-mbps max_pacing_mbps "pacing cap per connection, not host-wide"
 cat >&3 <<EOF
-   Live:        ${SUDO}ssctl set-module-config --max-pacing-mbps 1200 ...
+   Live:        $SSCTL_CMD set-module-config --max-pacing-mbps 1200 ...
                 Absolute: each flag left out is sent as its built-in default --
-                copy the current values from ${SUDO}ssctl flows first. Lost
+                copy the current values from $SSCTL_CMD flows first. Lost
                 when skyline-speederd restarts.
-                ${SUDO}ssctl reset-module-config    back to the file's values
+                $SSCTL_CMD reset-module-config    back to the file's values
    Persistent:  edit $CFG, check it with
                 ${SUDO}skyline-speederd --config $CFG --validate-only
                 then $RESTART_CMD

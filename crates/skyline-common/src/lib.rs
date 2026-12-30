@@ -56,8 +56,8 @@ bitflags! {
         /// applies regardless of `enabled_modules`. See
         /// bpf/include/skyline_abi.h's SKYLINE_FEATURE_AUTO_PACING doc comment.
         const AUTO_PACING = 1 << 5;
-        /// Independent of the tuning coefficients. Requires M2 and M4.
-        const FIXED_120_MBPS = 1 << 6;
+        /// Bit 6 identifies the older 120 Mbps object. Requires M2 and M4.
+        const FIXED_100_MBPS = 1 << 7;
     }
 }
 
@@ -148,8 +148,16 @@ pub struct LossClassifierConfig {
     /// every BDP-derived cwnd target and the pacing rate (bw_bps is a
     /// *delivered*-rate filter and so under-provisions by (1-p) at loss
     /// rate p). 0.0 = disabled (inflation always exactly 1.0x).
+    // Omitted adaptive ceilings in legacy files disabled compensation.
     #[serde(default)]
     pub loss_inflation_max_ratio: f64,
+    /// Independent ceiling for fixed mode, including while queueing.
+    #[serde(default = "default_fixed_loss_ratio")]
+    pub fixed_loss_inflation_max_ratio: f64,
+}
+
+pub fn default_fixed_loss_ratio() -> f64 {
+    0.10
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -517,7 +525,7 @@ pub struct ModuleTuningConfig {
     pub cruise_pacing_gain: f64,
     /// See `AdaptiveCwndConfig::guardrail_gain`.
     pub guardrail_gain: f64,
-    /// See `LossClassifierConfig::loss_inflation_max_ratio`.
+    /// The active path's loss ceiling from `LossClassifierConfig`.
     pub loss_inflation_max_ratio: f64,
     pub prr_pacing_enabled: bool,
     pub auto_pacing_enabled: bool,
@@ -543,16 +551,14 @@ impl ModuleTuningConfig {
             cruise_inflight_gain: config.adaptive_cwnd.cruise_inflight_gain,
             cruise_pacing_gain: config.adaptive_cwnd.cruise_pacing_gain,
             guardrail_gain: config.adaptive_cwnd.guardrail_gain,
-            loss_inflation_max_ratio: config.loss_classifier.loss_inflation_max_ratio,
+            loss_inflation_max_ratio: config.loss_ratio(),
             prr_pacing_enabled: config.prr_pacing_enabled,
             auto_pacing_enabled: config.auto_pacing_enabled,
         }
     }
 
-    /// Write this snapshot back into an `SkylineConfig` in place. Callers are
-    /// responsible for re-running `validate()` afterwards and rolling back
-    /// (by calling `apply_to` again with a pre-change snapshot) on failure --
-    /// see `Request::SetModuleConfig`/`ResetModuleConfig` in `skyline-speederd`.
+    /// Apply the loss ceiling to the currently selected path. The caller
+    /// validates the result and restores the previous configuration on failure.
     pub fn apply_to(&self, config: &mut SkylineConfig) {
         config.max_pacing_mbps = self.max_pacing_mbps;
         config.max_cwnd_packets = self.max_cwnd_packets;
@@ -568,7 +574,11 @@ impl ModuleTuningConfig {
         config.adaptive_cwnd.cruise_inflight_gain = self.cruise_inflight_gain;
         config.adaptive_cwnd.cruise_pacing_gain = self.cruise_pacing_gain;
         config.adaptive_cwnd.guardrail_gain = self.guardrail_gain;
-        config.loss_classifier.loss_inflation_max_ratio = self.loss_inflation_max_ratio;
+        if config.fixed_mode() {
+            config.loss_classifier.fixed_loss_inflation_max_ratio = self.loss_inflation_max_ratio;
+        } else {
+            config.loss_classifier.loss_inflation_max_ratio = self.loss_inflation_max_ratio;
+        }
         config.prr_pacing_enabled = self.prr_pacing_enabled;
         config.auto_pacing_enabled = self.auto_pacing_enabled;
     }
@@ -593,9 +603,9 @@ pub struct SkylineConfig {
     /// independent-of-`enabled_modules` shape as `prr_pacing_enabled`.
     #[serde(default = "default_true")]
     pub auto_pacing_enabled: bool,
-    /// Persistent opt-in. Legacy configurations use the adaptive model.
-    #[serde(default)]
-    pub fixed_120_mbps: bool,
+    /// True selects fixed 100 Mbps with either spelling. Omit both for adaptive mode.
+    #[serde(default, alias = "fixed_120_mbps")]
+    pub fixed_100_mbps: bool,
     pub fallback_cc: String,
     pub max_pacing_mbps: u64,
     pub max_cwnd_packets: u32,
@@ -651,17 +661,18 @@ impl SkylineConfig {
     pub fn with_send_mode(content: &str, fixed: bool) -> Result<String, ConfigError> {
         #[derive(Deserialize)]
         struct Mode {
-            fixed_120_mbps: Option<toml::Spanned<bool>>,
+            #[serde(alias = "fixed_120_mbps")]
+            fixed_100_mbps: Option<toml::Spanned<bool>>,
         }
 
         let text = content.trim_start_matches('\u{feff}');
         let mode: Mode = toml::from_str(text).map_err(ConfigError::Parse)?;
         let mut edited = text.to_owned();
-        if let Some(value) = mode.fixed_120_mbps {
+        if let Some(value) = mode.fixed_100_mbps {
             edited.replace_range(value.span(), if fixed { "true" } else { "false" });
         } else if fixed {
             let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-            edited.insert_str(0, &format!("fixed_120_mbps = true{newline}"));
+            edited.insert_str(0, &format!("fixed_100_mbps = true{newline}"));
         }
         edited.insert_str(0, &content[..content.len() - text.len()]);
         Ok(edited)
@@ -690,10 +701,12 @@ impl SkylineConfig {
     /// a newer peer must go on decoding. Nothing is validated here; `load`
     /// does that next.
     pub fn from_toml(content: &str) -> Result<Self, ConfigError> {
-        let file: toml::Table = toml::from_str(content).map_err(ConfigError::Parse)?;
+        let mut file: toml::Table = toml::from_str(content).map_err(ConfigError::Parse)?;
         let config: Self = toml::Value::Table(file.clone())
             .try_into()
             .map_err(ConfigError::Parse)?;
+        // Deserialization above also rejects both spellings in one file.
+        file.remove("fixed_120_mbps");
         let Ok(toml::Value::Table(known)) = toml::Value::try_from(&with_every_key(&config)) else {
             return Err(ConfigError::Invalid(
                 "the configuration could not be written back out to check it for unknown keys",
@@ -760,6 +773,10 @@ impl SkylineConfig {
                 "loss_inflation_max_ratio",
                 self.loss_classifier.loss_inflation_max_ratio,
             ),
+            (
+                "fixed_loss_inflation_max_ratio",
+                self.loss_classifier.fixed_loss_inflation_max_ratio,
+            ),
         ] {
             if !value.is_finite() {
                 return Err(ConfigError::NotFinite(name, value));
@@ -818,12 +835,19 @@ impl SkylineConfig {
         // Ceiling matches SKYLINE_LOSS_INFLATION_MAX_PERMILLE (500 permille,
         // 1/(1-0.5) = 2.0x) on the BPF side -- see
         // skyline_loss_inflation_permille()'s doc comment in bpf/skyline_cc.bpf.c.
-        if !(0.0..=0.5).contains(&self.loss_classifier.loss_inflation_max_ratio) {
-            return Err(ConfigError::Ratio(
+        for (name, value) in [
+            (
                 "loss_inflation_max_ratio",
-                0.5,
                 self.loss_classifier.loss_inflation_max_ratio,
-            ));
+            ),
+            (
+                "fixed_loss_inflation_max_ratio",
+                self.loss_classifier.fixed_loss_inflation_max_ratio,
+            ),
+        ] {
+            if !(0.0..=0.5).contains(&value) {
+                return Err(ConfigError::Ratio(name, 0.5, value));
+            }
         }
         // Every mode gain must be >= 1.0 -- fairness is not a design goal;
         // nothing here is meant to ever send slower than the neutral rate.
@@ -966,10 +990,24 @@ impl SkylineConfig {
         if self.auto_pacing_enabled {
             mask |= FeatureMask::AUTO_PACING;
         }
-        if self.fixed_120_mbps {
-            mask |= FeatureMask::FIXED_120_MBPS;
+        if self.fixed_100_mbps {
+            mask |= FeatureMask::FIXED_100_MBPS;
         }
         mask
+    }
+
+    pub fn fixed_mode(&self) -> bool {
+        self.fixed_100_mbps
+            && self.enabled_modules.contains(&Module::AdaptiveCwnd)
+            && self.enabled_modules.contains(&Module::Pacing)
+    }
+
+    fn loss_ratio(&self) -> f64 {
+        if self.fixed_mode() {
+            self.loss_classifier.fixed_loss_inflation_max_ratio
+        } else {
+            self.loss_classifier.loss_inflation_max_ratio
+        }
     }
 
     pub fn kernel_config(&self) -> KernelConfig {
@@ -992,7 +1030,7 @@ impl SkylineConfig {
             startup_gain_permille: permille(self.adaptive_cwnd.startup_gain),
             cruise_inflight_permille: permille(self.adaptive_cwnd.cruise_inflight_gain),
             cruise_pacing_permille: permille(self.adaptive_cwnd.cruise_pacing_gain),
-            loss_inflation_max_permille: permille(self.loss_classifier.loss_inflation_max_ratio),
+            loss_inflation_max_permille: permille(self.loss_ratio()),
             guardrail_gain_permille: permille(self.adaptive_cwnd.guardrail_gain),
             min_cwnd_packets: self.min_cwnd_packets,
             reserved: 0,
@@ -1141,7 +1179,7 @@ pub struct KernelConfig {
     pub cruise_inflight_permille: u32,
     /// See `AdaptiveCwndConfig::cruise_pacing_gain`.
     pub cruise_pacing_permille: u32,
-    /// See `LossClassifierConfig::loss_inflation_max_ratio`.
+    /// The active path's loss ceiling from `LossClassifierConfig`.
     pub loss_inflation_max_permille: u32,
     /// See `AdaptiveCwndConfig::guardrail_gain`. Reuses the slot that used
     /// to be unused padding (`reserved`, always 0) -- struct size and field
@@ -1518,7 +1556,11 @@ pub struct RuntimeStatus {
     pub modules: Vec<Module>,
     /// Configured mode. It only acts when adaptive-cwnd and pacing are active.
     #[serde(default)]
-    pub fixed_120_mbps: bool,
+    pub fixed_100_mbps: bool,
+    /// False in adaptive mode for legacy readers. Only a 120 Mbps daemon
+    /// can report true. Omitted when fixed 100 Mbps is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_120_mbps: Option<bool>,
     /// Whether the attached CC object advertises guarded adaptive CRUISE.
     /// Unknown while detached or when reading a reply from an older daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1548,6 +1590,12 @@ pub struct RuntimeStatus {
     /// own memory and are pushed atomically to the BPF config map, so there
     /// is no external sysctl-style tampering vector to reconcile against.
     pub module_tuning: ModuleTuningConfig,
+    /// Keep both live overrides in upgrade logs. The installer reads
+    /// `loss_inflation_max_ratio` by name, so leave that key unique.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_loss_inflation_max_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_loss_inflation_max_ratio: Option<f64>,
     pub capabilities: CapabilityReport,
     /// `[guard]` state; defaulted (disarmed, zero counters) when decoded from
     /// a daemon older than the guard.
@@ -1674,7 +1722,8 @@ pub enum Request {
     Validate,
     /// Persist this setting alone and publish it to a running attachment.
     SetMode {
-        fixed_120_mbps: bool,
+        #[serde(alias = "fixed_120_mbps")]
+        fixed_100_mbps: bool,
     },
     Enable {
         modules: Option<Vec<Module>>,
@@ -1699,6 +1748,10 @@ pub enum Request {
     ResetRackRto,
     SetModuleConfig {
         config: ModuleTuningConfig,
+        /// An omitted CLI flag carries the adaptive default for older daemons.
+        /// Resolve the fixed default at apply time, after any mode switch.
+        #[serde(default)]
+        use_fixed_loss_default: bool,
     },
     ResetModuleConfig,
     SetRetransmitDscp {
@@ -1717,6 +1770,15 @@ pub enum Request {
     /// via `Daemon`'s field `Drop` impls once `serve()` returns and the
     /// daemon value goes out of scope.
     Shutdown,
+}
+
+/// Every reply can include a status, even for a command that changes settings.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ClientRequest {
+    #[serde(default)]
+    pub supports_fixed_100: bool,
+    #[serde(flatten)]
+    pub request: Request,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2165,14 +2227,14 @@ mod tests {
 
     #[test]
     fn editing_send_mode_preserves_the_surrounding_toml() {
-        let legacy = "\u{feff}# fixed_120_mbps = false\r\n[guard]\r\ninterval_s = 9\r\n";
+        let legacy = "\u{feff}# fixed_100_mbps = false\r\n[guard]\r\ninterval_s = 9\r\n";
         assert_eq!(
             SkylineConfig::with_send_mode(legacy, false).unwrap(),
             legacy
         );
         assert_eq!(
             SkylineConfig::with_send_mode(legacy, true).unwrap(),
-            legacy.replacen('#', "fixed_120_mbps = true\r\n#", 1)
+            legacy.replacen('#', "fixed_100_mbps = true\r\n#", 1)
         );
         let file = "\u{feff}# true\r\n  \"fi\\u0078ed_120_mbps\"  = false # false\r\n";
         let enabled = SkylineConfig::with_send_mode(file, true).unwrap();
@@ -2181,30 +2243,47 @@ mod tests {
             SkylineConfig::with_send_mode(&enabled, false).unwrap(),
             file
         );
-        assert!(SkylineConfig::with_send_mode("fixed_120_mbps = 1", true).is_err());
+        assert!(SkylineConfig::with_send_mode("fixed_100_mbps = 1", true).is_err());
     }
 
     #[test]
-    fn fixed_120_is_opt_in_and_independent_of_module_tuning() {
+    fn fixed_100_selects_its_own_loss_ceiling_only_with_m2_and_m4() {
         for template in [
             include_str!("../../../config/speeder.toml"),
             include_str!("../../../config/speeder-guest.toml"),
         ] {
             let default = SkylineConfig::from_toml(template).unwrap();
-            assert!(!default.fixed_120_mbps);
-            let legacy = template.replace("fixed_120_mbps = false", "");
+            assert!(!default.fixed_100_mbps);
+            let legacy = template.replace("fixed_100_mbps = false", "");
+            let omitted = legacy.replace("\nloss_inflation_max_ratio = 0.10\n", "\n");
+            let omitted = SkylineConfig::from_toml(&omitted).unwrap();
+            assert_eq!(omitted.kernel_config().loss_inflation_max_permille, 0);
             let mut config = SkylineConfig::from_toml(&legacy).unwrap();
-            assert!(!config.fixed_120_mbps);
+            assert!(!config.fixed_100_mbps);
             assert_eq!(config.kernel_config().feature_mask, 63);
             let tuning = ModuleTuningConfig::from_config(&config);
             assert_eq!(tuning, ModuleTuningConfig::from_config(&default));
-            config.fixed_120_mbps = true;
-            tuning.apply_to(&mut config);
+            assert_eq!(config.kernel_config().loss_inflation_max_permille, 100);
+            config.fixed_100_mbps = true;
             assert_eq!(
                 config.kernel_config().feature_mask,
-                default.kernel_config().feature_mask | FeatureMask::FIXED_120_MBPS.bits()
+                default.kernel_config().feature_mask | FeatureMask::FIXED_100_MBPS.bits()
             );
+            assert_eq!(config.kernel_config().loss_inflation_max_permille, 100);
+            let mut fixed = ModuleTuningConfig::from_config(&config);
+            assert_eq!(fixed.loss_inflation_max_ratio, 0.10);
+            fixed.loss_inflation_max_ratio = 0.0;
+            fixed.apply_to(&mut config);
+            for module in [Module::AdaptiveCwnd, Module::Pacing] {
+                config.enabled_modules.retain(|m| *m != module);
+                assert_eq!(config.kernel_config().loss_inflation_max_permille, 100);
+                config.enabled_modules.push(module);
+                assert_eq!(config.kernel_config().loss_inflation_max_permille, 0);
+            }
+            config.fixed_100_mbps = false;
             assert_eq!(tuning, ModuleTuningConfig::from_config(&config));
+            config.loss_classifier.fixed_loss_inflation_max_ratio = 0.51;
+            assert!(config.validate().is_err());
         }
     }
 
@@ -2222,13 +2301,27 @@ mod tests {
     }
 
     #[test]
-    fn installer_switches_fixed_120_without_changing_other_settings() {
-        let edit = |value: &str, input: &str| edit_config("set_fixed_120", value, input);
+    fn installer_switches_fixed_100_without_changing_other_settings() {
+        let edit = |value: &str, input: &str| edit_config("set_fixed_mode", value, input);
         let template = include_str!("../../../config/speeder-guest.toml");
-        let legacy = template.replace("fixed_120_mbps = false\n", "");
-        for input in [template, &legacy] {
+        let legacy = template.replace("fixed_100_mbps = false\n", "");
+        let previous = template
+            .replace("fixed_100_mbps", "fixed_120_mbps")
+            .replace("fixed_loss_inflation_max_ratio = 0.10", "");
+        let custom = template.replace(
+            "fixed_loss_inflation_max_ratio = 0.10",
+            "fixed_loss_inflation_max_ratio = 0.20",
+        );
+        for (input, expected) in [
+            (template, 100),
+            (&legacy, 100),
+            (&previous, 100),
+            (&custom, 200),
+        ] {
             let enabled = edit("true", input);
-            assert!(SkylineConfig::from_toml(&enabled).unwrap().fixed_120_mbps);
+            let config = SkylineConfig::from_toml(&enabled).unwrap();
+            assert!(config.fixed_100_mbps);
+            assert_eq!(config.kernel_config().loss_inflation_max_permille, expected);
             let disabled = edit("false", enabled.trim_end());
             assert_eq!(
                 toml::Value::try_from(SkylineConfig::from_toml(&disabled).unwrap()).unwrap(),
@@ -2236,8 +2329,8 @@ mod tests {
             );
         }
         assert_eq!(
-            edit("true", "fixed_120_mbps = false  # keep this"),
-            "fixed_120_mbps = true  # keep this\n"
+            edit("true", "fixed_100_mbps = false  # keep this"),
+            "fixed_100_mbps = true  # keep this\n"
         );
     }
 
@@ -2250,7 +2343,7 @@ mod tests {
         let tuning = ModuleTuningConfig::from_config(&target);
         let mut host = SkylineConfig::load("../../config/speeder.toml").unwrap();
         host.fallback_cc = "reno".into();
-        host.fixed_120_mbps = true;
+        host.fixed_100_mbps = true;
         host.runtime.tc_interface = Some("eth9".into());
         host.redundancy.enabled = false;
         let mut custom = toml::Table::try_from(&tuning).unwrap();
@@ -2264,10 +2357,12 @@ mod tests {
         }
         let custom: ModuleTuningConfig = custom.try_into().unwrap();
         custom.apply_to(&mut host);
+        host.loss_classifier.loss_inflation_max_ratio = 0.33;
         let input = toml::to_string(&host).unwrap();
         let output = edit_config("reset_tuning", template, &input);
         let actual = SkylineConfig::from_toml(&output).unwrap();
         tuning.apply_to(&mut host);
+        host.loss_classifier = target.loss_classifier;
         assert_eq!(
             toml::Value::try_from(&actual).unwrap(),
             toml::Value::try_from(&host).unwrap()

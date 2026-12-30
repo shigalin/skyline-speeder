@@ -30,7 +30,7 @@ Skyline Speeder는 한쪽에만 설치하는 TCP 가속 소프트웨어입니다
 
 - **측정한 뒤 보낸다:** 윈도우 크기는 측정한 대역폭 × 기준 RTT에 맞춰지며, 패킷이 유실되어도 줄어들지 않습니다.
 - **보정하고 페이싱한다:** 측정한 손실률만큼 전송률을 높여 보정하되 상한을 두고, `fq`를 통해 일정한 간격으로 내보냅니다.
-- **브레이크는 하나뿐:** 큐잉 지연이 늘어나거나 ECN 마킹이 들어올 때만 속도를 줄입니다.
+- **적응형 보호.** 큐잉 지연이 늘어나거나 ECN 표시를 받으면 속도를 줄입니다. 재전송이 반복되고 ACK가 거의 진전되지 않을 때도 전송 속도와 윈도 증가를 제한합니다.
 - **짧은 응답 우선:** 연결마다 핸드셰이크와 첫 64 KiB를 10 ms 간격으로 두 번씩 보냅니다. 그래서 패킷 하나가 유실되어도 재전송 타이머를 기다리지 않고 몇 밀리초 지연으로 끝납니다.
 
 > [!IMPORTANT]
@@ -78,20 +78,20 @@ sudo ./install.sh --check      # 사전 점검만 수행, 시스템은 변경하
 sudo ./install.sh              # 공개 릴리스 설치 (릴리스를 실행할 수 없는 환경에서만 빌드)
 sudo ./install.sh --source     # 현재 소스 트리를 빌드해서 설치
 sudo ./install.sh --release v0.6.4   # 지정한 공개 릴리스 설치, 불가능하면 중단
-sudo ./install.sh --source --fixed-120     # 연결당 120 Mbps로 고정
-sudo ./install.sh --source --no-fixed-120  # 기본 적응형 모드로 복원
-sudo ./install.sh --reset-tuning     # 설치 또는 업그레이드 시 대상 버전의 기본값 17개 적용
+sudo ./install.sh --source --fixed-100     # 연결당 100 Mbps로 고정
+sudo ./install.sh --source --no-fixed-100  # 기본 적응형 모드로 복원
+sudo ./install.sh --reset-tuning     # 설치 또는 업그레이드 시 대상 버전의 기본값 적용
 sudo ./install.sh --uninstall --restore-pre-install   # 제거 후 설치 전의 혼잡 제어와 qdisc로 되돌림
 ```
 
-기본값은 적응형 모드입니다. `adaptive-cwnd`와 `pacing`이 모두 켜져 있을 때 `--fixed-120`은 연결당 목표를 120 Mbps로 고정합니다. 대역폭을 추정하지 않으며 ECN CE를 받아도 자동으로 감속하지 않습니다. 상한은 그대로 적용됩니다. 업그레이드 후에도 설정이 유지되며 `ssctl status`로 확인할 수 있습니다.
+기본값은 적응형 모드입니다. `adaptive-cwnd`와 `pacing`이 모두 켜져 있을 때 `--fixed-100`은 연결당 목표를 100 Mbps로 고정합니다. 고정 모드에서 `loss-classifier`는 대기열 지연이 커져도 손실을 보상하며 새 ECN CE 표시가 감지된 라운드만 보상을 중단합니다. 두 모드 모두 손실 보상 한도의 기본값은 10%입니다. 이 설정에서 고정 모드의 목표 전송 속도는 최대 111.1 Mbps입니다. 속도 상한은 그대로 적용됩니다. 업그레이드 후에도 선택한 모드가 유지되며 `ssctl status`로 확인할 수 있습니다.
 
-업그레이드할 때는 설치 스크립트를 다시 실행하면 됩니다. 진행 중인 흐름을 최대 60초 동안 드레인한 뒤 `skyline_cc`를 다시 적용합니다. 새로 설치할 때 기본값은 `cruise_pacing_gain = 1.10`입니다. 업그레이드 시 기존 설정이 유지됩니다. `--reset-tuning`을 추가하면 대상 버전의 기본값 17개를 적용하며, 설정 파일을 변경하기 전에 백업합니다.
+업그레이드할 때는 설치 스크립트를 다시 실행하면 됩니다. 진행 중인 흐름을 최대 60초 동안 드레인한 뒤 `skyline_cc`를 다시 적용합니다. 새로 설치할 때 기본값은 `cruise_pacing_gain = 1.10`입니다. 업그레이드 시 기존 설정이 유지됩니다. `--reset-tuning`을 추가하면 대상 버전의 기본값을 적용하며, 설정 파일을 변경하기 전에 백업합니다.
 
 **일상 운영:**
 
 ```bash
-sudo ssctl mode fixed-120                       # 연결당 120 Mbps로 고정하고 저장
+sudo ssctl mode fixed-100                       # 연결당 100 Mbps로 고정하고 저장
 sudo ssctl mode adaptive                        # 적응형 모드로 복원하고 저장
 sudo ssctl drain                                # 정상 분리(graceful detach): 새 연결은 fallback_cc 사용
 sudo ssctl enable                               # 다시 적용

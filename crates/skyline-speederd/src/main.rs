@@ -15,11 +15,11 @@ use libbpf_rs::{
     TcHook, TcHookBuilder, TC_EGRESS,
 };
 use skyline_common::{
-    CapabilityReport, FeatureMask, MetricsWindow, Module, ModuleTuningConfig, RackRtoConfig,
-    RackRtoStats, RackRtoStatus, RackTuningConfig, RackTuningStatus, RedundancyConfig,
-    RedundancyStats, RedundancyStatus, Request, Response, RetransmitDscpConfig,
-    RetransmitDscpStats, RetransmitDscpStatus, RuntimeStatus, SkylineConfig, SkylineEvent,
-    SkylineMetrics, TcStats, ABI_VERSION, SKYLINE_CC_NAME,
+    CapabilityReport, ClientRequest, FeatureMask, LossClassifierConfig, MetricsWindow, Module,
+    ModuleTuningConfig, RackRtoConfig, RackRtoStats, RackRtoStatus, RackTuningConfig,
+    RackTuningStatus, RedundancyConfig, RedundancyStats, RedundancyStatus, Request, Response,
+    RetransmitDscpConfig, RetransmitDscpStats, RetransmitDscpStatus, RuntimeStatus, SkylineConfig,
+    SkylineEvent, SkylineMetrics, TcStats, ABI_VERSION, SKYLINE_CC_NAME,
 };
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -90,7 +90,7 @@ impl BpfRuntime {
         // the attach succeeds.
         set_default_congestion_control(&config.fallback_cc)?;
         let (mut cc_object, struct_ops_map, cc_features) =
-            load_cc_object(&cc_path, config.fixed_120_mbps)?;
+            load_cc_object(&cc_path, config.fixed_100_mbps)?;
         let mut runtime = Self {
             objects: Vec::new(),
             links: Vec::new(),
@@ -991,13 +991,13 @@ fn check_object_abi(path: &Path, version: Option<u32>) -> Result<()> {
     }
 }
 
-fn check_cc_features(path: &Path, object: &OpenObject, fixed_120_mbps: bool) -> Result<u32> {
+fn check_cc_features(path: &Path, object: &OpenObject, fixed_100_mbps: bool) -> Result<u32> {
     check_object_abi(path, object_abi_word(object, 0))?;
     let features = object_abi_word(object, 1).unwrap_or(0);
     // M2 and M4 can be enabled later without reloading the object.
-    if fixed_120_mbps && features & FeatureMask::FIXED_120_MBPS.bits() == 0 {
+    if fixed_100_mbps && features & FeatureMask::FIXED_100_MBPS.bits() == 0 {
         bail!(
-            "{} does not support fixed_120_mbps: install the matching BPF objects in runtime.bpf_dir",
+            "{} does not support fixed_100_mbps: install the matching BPF objects in runtime.bpf_dir",
             path.display()
         );
     }
@@ -1010,9 +1010,9 @@ fn check_cc_features(path: &Path, object: &OpenObject, fixed_120_mbps: bool) -> 
 /// never reaches a kernel that would reject it. An object from before
 /// `skyline_cc_txs` existed has `skyline_cc` alone, which is then the one on
 /// any kernel.
-fn load_cc_object(path: &Path, fixed_120_mbps: bool) -> Result<(Object, &'static str, u32)> {
+fn load_cc_object(path: &Path, fixed_100_mbps: bool) -> Result<(Object, &'static str, u32)> {
     let mut object = open_object(path)?;
-    let features = check_cc_features(path, &object, fixed_120_mbps)?;
+    let features = check_cc_features(path, &object, fixed_100_mbps)?;
     let mut wanted = struct_ops_map_for_kernel();
     if !object
         .maps()
@@ -1095,7 +1095,7 @@ fn uses_staged_bpf(live: &Path, file: &str) -> bool {
     false
 }
 
-fn verify_bpf_objects(dir: &Path, fixed_120_mbps: bool, staged: Option<&Path>) -> Result<()> {
+fn verify_bpf_objects(dir: &Path, fixed_100_mbps: bool, staged: Option<&Path>) -> Result<()> {
     // The service starts in /. Check custom objects individually since only
     // some of them may link back to the files installed by this upgrade.
     let live = staged.map(|_| Path::new("/").join(dir));
@@ -1106,10 +1106,10 @@ fn verify_bpf_objects(dir: &Path, fixed_120_mbps: bool, staged: Option<&Path>) -
             let path = root.join(&file);
             if name == "skyline_cc" {
                 // Use the same struct_ops map as a real attach.
-                let (_object, map, features) = load_cc_object(&path, fixed_120_mbps)
+                let (_object, map, features) = load_cc_object(&path, fixed_100_mbps)
                     .with_context(|| format!("verify {name}"))?;
                 eprintln!("{name}: loaded with struct_ops map {map}");
-                if features & CC_CRUISE_GUARDS == 0 && !fixed_120_mbps {
+                if features & CC_CRUISE_GUARDS == 0 && !fixed_100_mbps {
                     eprintln!(
                         "{} does not advertise the current adaptive CRUISE safeguards",
                         path.display()
@@ -1194,6 +1194,8 @@ struct Daemon {
     /// three top-level limits) present in the configuration file at startup,
     /// restored by `Request::ResetModuleConfig`.
     module_tuning_defaults: ModuleTuningConfig,
+    // The live tuning snapshot exposes only the active mode's ceiling.
+    loss_classifier_defaults: LossClassifierConfig,
     /// The `[retransmit_dscp]` value present in the configuration file at
     /// startup, restored by `Request::ResetRetransmitDscp` and reported as
     /// `declared`.
@@ -1228,6 +1230,7 @@ impl Daemon {
         let capabilities = probe_capabilities(&config);
         let rack_rto_defaults = config.rack_rto;
         let module_tuning_defaults = ModuleTuningConfig::from_config(&config);
+        let loss_classifier_defaults = config.loss_classifier.clone();
         let retransmit_dscp_defaults = config.retransmit_dscp;
         let redundancy_defaults = config.redundancy;
         // Dynamic RTO and retransmit DSCP marking start off, whatever the
@@ -1264,6 +1267,7 @@ impl Daemon {
             policy: None,
             rack_rto_defaults,
             module_tuning_defaults,
+            loss_classifier_defaults,
             retransmit_dscp_defaults,
             redundancy_defaults,
             accelerating: false,
@@ -1345,12 +1349,14 @@ impl Daemon {
         let redundancy_stats = self.tc.as_ref().and_then(TcRuntime::redundancy_stats);
         let metrics = self.runtime.as_ref().and_then(BpfRuntime::metrics);
         let metrics_recent = self.runtime.as_ref().and_then(BpfRuntime::metrics_recent);
+        let loss = &self.config.loss_classifier;
         RuntimeStatus {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             enabled: self.runtime.is_some(),
             generation: self.config.generation,
             modules: self.config.enabled_modules.clone(),
-            fixed_120_mbps: self.config.fixed_120_mbps,
+            fixed_100_mbps: self.config.fixed_100_mbps,
+            fixed_120_mbps: (!self.config.fixed_100_mbps).then_some(false),
             cc_cruise_guards: self
                 .runtime
                 .as_ref()
@@ -1380,6 +1386,8 @@ impl Daemon {
                 stats: redundancy_stats,
             },
             module_tuning: ModuleTuningConfig::from_config(&self.config),
+            adaptive_loss_inflation_max_ratio: Some(loss.loss_inflation_max_ratio),
+            fixed_loss_inflation_max_ratio: Some(loss.fixed_loss_inflation_max_ratio),
             capabilities,
             guard: self.guard.status(),
             uptime_s: self.started.elapsed().as_secs(),
@@ -1637,19 +1645,21 @@ impl Daemon {
                 }
                 Ok("rack RTO tuning reset to configuration defaults".to_owned())
             }
-            Request::SetMode { fixed_120_mbps } => self.set_mode(fixed_120_mbps),
-            Request::SetModuleConfig { config } => {
+            Request::SetMode { fixed_100_mbps } => self.set_mode(fixed_100_mbps),
+            Request::SetModuleConfig {
+                mut config,
+                use_fixed_loss_default,
+            } => {
                 // Unlike SetRackRto, no `bail!` when `self.runtime` is None:
                 // these coefficients only matter once Skyline Speeder CC is enabled, so
                 // updating `self.config` now and letting the next `Enable`
                 // pick it up naturally (via BpfRuntime::load's
                 // update_config_maps call) is correct, not a missed error.
-                let previous = ModuleTuningConfig::from_config(&self.config);
-                config.apply_to(&mut self.config);
-                if let Err(error) = self.config.validate() {
-                    previous.apply_to(&mut self.config);
-                    return Err(error.into());
+                if use_fixed_loss_default && self.config.fixed_mode() {
+                    config.loss_inflation_max_ratio = skyline_common::default_fixed_loss_ratio();
                 }
+                config.apply_to(&mut self.config);
+                self.config.validate()?;
                 self.config.generation = self.config.generation.saturating_add(1);
                 if let Some(runtime) = &mut self.runtime {
                     runtime.update_config(&self.config)?;
@@ -1661,6 +1671,7 @@ impl Daemon {
             }
             Request::ResetModuleConfig => {
                 self.module_tuning_defaults.apply_to(&mut self.config);
+                self.config.loss_classifier = self.loss_classifier_defaults.clone();
                 // The file's values passed at startup, but with the module
                 // set an enable has changed since: pacing on and the file's
                 // max_pacing_mbps = 0 would publish pacing without a cap.
@@ -2231,8 +2242,35 @@ const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 fn handle_stream(daemon: &mut Daemon, stream: UnixStream) -> Result<bool> {
     let line = read_request(&stream, CLIENT_IO_TIMEOUT)?;
     stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
-    let (should_shutdown, response) = match serde_json::from_str::<Request>(line.trim()) {
-        Ok(request) => (matches!(request, Request::Shutdown), daemon.handle(request)),
+    let (should_shutdown, response) = match serde_json::from_str::<ClientRequest>(line.trim()) {
+        Ok(ClientRequest {
+            request,
+            supports_fixed_100,
+        }) => {
+            let shutdown = matches!(request, Request::Shutdown);
+            // Old clients report fixed 100 as adaptive and cannot tell
+            // which mode's loss ceiling they would be changing.
+            let incompatible = !supports_fixed_100
+                && daemon.config.fixed_100_mbps
+                && (matches!(request, Request::Status | Request::Flows)
+                    || (daemon.config.fixed_mode()
+                        && matches!(request, Request::SetModuleConfig { .. })));
+            let mut response = if incompatible {
+                Response {
+                    ok: false,
+                    message: "Fixed 100 Mb/s configured. Update ssctl to read or tune this mode."
+                        .into(),
+                    status: None,
+                    flows: None,
+                }
+            } else {
+                daemon.handle(request)
+            };
+            if !supports_fixed_100 && daemon.config.fixed_100_mbps {
+                response.status = None;
+            }
+            (shutdown, response)
+        }
         // An answer rather than a closed connection, which ssctl reports as
         // "EOF while parsing" -- what a command this daemon does not know,
         // from a newer ssctl, used to get.
@@ -2356,7 +2394,7 @@ fn run(arguments: &Arguments) -> Result<()> {
         validate_capabilities(&daemon.capabilities)?;
         if arguments.verify_bpf {
             let dir = &daemon.config.runtime.bpf_dir;
-            let fixed = daemon.config.fixed_120_mbps;
+            let fixed = daemon.config.fixed_100_mbps;
             let staged = arguments.staged_bpf_dir.as_deref();
             verify_bpf_objects(dir, fixed, staged)?;
             eprintln!("all BPF objects passed the kernel verifier");
@@ -2930,11 +2968,79 @@ mod tests {
         fs::remove_dir_all(&dir).expect("clean up");
     }
 
+    /// An ssctl from 0.6.4 reads fixed 100 as adaptive and cannot tell which
+    /// mode's loss ceiling it would set, so it gets neither.
+    #[test]
+    fn an_old_client_cannot_misread_or_tune_fixed_100() {
+        fn ask(daemon: &mut Daemon, request: serde_json::Value) -> Response {
+            let (client, server) = UnixStream::pair().expect("socket pair");
+            (&client)
+                .write_all(format!("{request}\n").as_bytes())
+                .expect("write");
+            assert!(!handle_stream(daemon, server).expect("handled"));
+            let mut line = String::new();
+            BufReader::new(&client).read_line(&mut line).expect("reply");
+            serde_json::from_str(line.trim()).expect("a response")
+        }
+
+        let dir = scratch_dir("old-client");
+        let mut daemon = offline_daemon(&dir);
+        daemon.config.fixed_100_mbps = true;
+        assert!(daemon.config.fixed_mode());
+        let mut tuning = ModuleTuningConfig::from_config(&daemon.config);
+        tuning.loss_inflation_max_ratio = 0.3;
+        let tune = serde_json::json!({"command": "set-module-config", "config": tuning});
+
+        for request in [
+            serde_json::json!({"command": "status"}),
+            serde_json::json!({"command": "flows"}),
+            tune.clone(),
+        ] {
+            let refused = ask(&mut daemon, request);
+            assert!(!refused.ok);
+            assert!(refused.message.contains("Update ssctl"));
+            assert!(refused.status.is_none() && refused.flows.is_none());
+        }
+        let loss = &daemon.config.loss_classifier;
+        assert_eq!(loss.loss_inflation_max_ratio, 0.10);
+        assert_eq!(loss.fixed_loss_inflation_max_ratio, 0.10);
+
+        // Commands that are safe in either mode still work, without a status.
+        let reset = ask(
+            &mut daemon,
+            serde_json::json!({"command": "reset-module-config"}),
+        );
+        assert!(reset.ok, "{}", reset.message);
+        assert!(reset.status.is_none());
+
+        // A client that knows the mode is served in full.
+        let mut marked = tune;
+        marked["supports_fixed_100"] = true.into();
+        let tuned = ask(&mut daemon, marked);
+        assert!(tuned.ok, "{}", tuned.message);
+        assert!(tuned.status.expect("a status").fixed_100_mbps);
+        let loss = &daemon.config.loss_classifier;
+        assert_eq!(loss.loss_inflation_max_ratio, 0.10);
+        assert_eq!(loss.fixed_loss_inflation_max_ratio, 0.3);
+
+        // Adaptive mode means the same to both generations.
+        daemon.config.fixed_100_mbps = false;
+        let adaptive = ask(&mut daemon, serde_json::json!({"command": "status"}));
+        assert!(adaptive.ok);
+        assert_eq!(
+            adaptive.status.expect("a status").fixed_120_mbps,
+            Some(false)
+        );
+        fs::remove_dir_all(&dir).expect("clean up");
+    }
+
     /// state.json is the status the reply carries, from one `status()`.
     #[test]
     fn the_state_file_is_what_the_reply_says() {
         let dir = scratch_dir("state");
         let mut daemon = offline_daemon(&dir);
+        daemon.config.loss_classifier.loss_inflation_max_ratio = 0.15;
+        daemon.config.loss_classifier.fixed_loss_inflation_max_ratio = 0.25;
         let response = daemon.handle(Request::Status);
         assert!(response.ok);
         let written: serde_json::Value =
@@ -2944,6 +3050,16 @@ mod tests {
             written,
             serde_json::to_value(response.status.expect("a status")).expect("JSON")
         );
+        assert_eq!(written["fixed_120_mbps"], false);
+        assert_eq!(written["module_tuning"]["loss_inflation_max_ratio"], 0.15);
+        daemon.config.fixed_100_mbps = true;
+        let fixed = serde_json::to_value(daemon.status()).unwrap();
+        assert!(fixed.get("fixed_120_mbps").is_none());
+        assert_eq!(fixed["module_tuning"]["loss_inflation_max_ratio"], 0.25);
+        for status in [written, fixed] {
+            assert_eq!(status["adaptive_loss_inflation_max_ratio"], 0.15);
+            assert_eq!(status["fixed_loss_inflation_max_ratio"], 0.25);
+        }
         fs::remove_dir_all(&dir).expect("clean up");
     }
 
