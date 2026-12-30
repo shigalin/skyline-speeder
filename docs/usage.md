@@ -100,14 +100,16 @@ A manual file change requires a daemon restart.
 
 With both `adaptive-cwnd` and `pacing` active, fixed mode skips bandwidth
 estimation and targets 100 Mbps per connection, subject to hard caps.
-With `loss-classifier` on, the default ceiling of 0.10 allows up to 111.1 Mbps.
-Queueing leaves compensation active. A fresh ECN CE mark pauses it for that round.
+Fixed-mode loss compensation is off by default. With `loss-classifier` on,
+setting the fixed ceiling to 0.10 allows up to 111.1 Mbps. Queueing leaves
+compensation active. A fresh ECN CE mark pauses it for that round.
 Loss, queue growth and ECN CE marks never lower the rate below 100 Mbps. This can
 cause retransmissions or stalls on shared or lower-capacity paths.
 
 In `[loss_classifier]`, set `fixed_loss_inflation_max_ratio` for fixed mode
-and `loss_inflation_max_ratio` for adaptive mode. Both templates set each to 0.10.
-Omitting the adaptive key in a file keeps compensation disabled for that path.
+and `loss_inflation_max_ratio` for adaptive mode. Both templates
+set the fixed ceiling to 0.0 and the adaptive ceiling to 0.10.
+Omitting either key in a file disables compensation for that path.
 `ssctl set-module-config --loss-inflation-max-ratio` changes the active path.
 `ssctl flows` shows that path's value. Switching modes restores the other
 path's own ceiling. Disabling either required module selects the adaptive ceiling.
@@ -190,7 +192,7 @@ sudo ssctl reset-module-config
 | `--cruise-inflight-gain` | **The most it may send beyond the theoretical value in the steady phase** | Holds up better under heavy loss | Cannot get data out under heavy loss | `3.0` |
 | `--cruise-pacing-gain` | **Baseline CRUISE pacing rate as a multiple of estimated bandwidth** | More aggressive, may build a queue | More conservative, lower throughput | `1.10` |
 | `--guardrail-gain` | **Baseline gain for queue or ECN protection** | Smaller reduction | Larger reduction for values above zero. Both 0 and 1 are neutral | `0.8` |
-| `--loss-inflation-max-ratio` | **The highest loss rate it compensates for** (up to 11.1% more at 0.10, 25% more at 0.20). With adaptive cwnd in CRUISE the boost tapers while delivery holds up | More compensation on random-loss links; on a congested bottleneck, the more it loses the more it sends | Less compensation; less likely to overload the link by itself | `0.10` |
+| `--loss-inflation-max-ratio` | **The highest loss rate it compensates for** (up to 11.1% more at 0.10, 25% more at 0.20). With adaptive cwnd in CRUISE the boost tapers while delivery holds up | More compensation on random-loss links; on a congested bottleneck, the more it loses the more it sends | Less compensation; less likely to overload the link by itself | Adaptive `0.10`, fixed `0.0` |
 | `--max-queue-delay-ms` | **How many milliseconds of queueing delay count as congestion** | Slows down later; higher latency | Slows down sooner; lower latency | `70` |
 | `--startup-gain` | **How hard a new connection ramps up at the start** | Faster ramp-up; may overshoot | Slower ramp-up, steadier | `3.0` |
 | `--initial-cwnd-packets` | **How many packets to send right from the start** (without probing slowly) | Faster small-file transfers | More conservative | `100` |
@@ -350,7 +352,7 @@ sudo systemctl restart skyline-speederd.service    # the attach unit restarts al
 | Parameter | Allowed range | Notes |
 |---|---|---|
 | `--bw-window-rtts` | **1 – 20** | Default 12. The guardrail can cut stale peaks early or hold the estimate if the previous clamp limited delivery. At 1, any drop in measured delivery below the previous estimate restores full loss compensation in CRUISE |
-| `--loss-inflation-max-ratio` | **0 – 0.5** | Both modes default to 0.10. 0.5 is the cap hard-coded on the BPF side (500‰) |
+| `--loss-inflation-max-ratio` | **0 – 0.5** | Defaults to 0.10 in adaptive mode and 0.0 in fixed mode. 0.5 is the cap hard-coded on the BPF side (500‰) |
 | `--guardrail-gain` | 0 – 1.0 | The daemon rounds gains to thousandths. Rounded gains of 0.000 and 1.000 cancel the boost. Intermediate values keep the guarded pacing gain at or below 0.999 before the pacing floor and caps. Persistent queueing with falling delivery can also limit the window |
 | `--startup-growth-ratio` | 0 – 1.0 | |
 | `--startup-gain` / `--cruise-*-gain` | **1.0 – 1000** | The larger it is, the more easily a queue builds. The cap was added in 0.5.2: beyond it, the kernel side's 32-bit multiplication of the gain by the loss compensation wraps around to a very small value |

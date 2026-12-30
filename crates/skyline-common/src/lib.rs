@@ -157,7 +157,7 @@ pub struct LossClassifierConfig {
 }
 
 pub fn default_fixed_loss_ratio() -> f64 {
-    0.10
+    0.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2269,16 +2269,16 @@ mod tests {
                 config.kernel_config().feature_mask,
                 default.kernel_config().feature_mask | FeatureMask::FIXED_100_MBPS.bits()
             );
-            assert_eq!(config.kernel_config().loss_inflation_max_permille, 100);
+            assert_eq!(config.kernel_config().loss_inflation_max_permille, 0);
             let mut fixed = ModuleTuningConfig::from_config(&config);
-            assert_eq!(fixed.loss_inflation_max_ratio, 0.10);
-            fixed.loss_inflation_max_ratio = 0.0;
+            assert_eq!(fixed.loss_inflation_max_ratio, 0.0);
+            fixed.loss_inflation_max_ratio = 0.20;
             fixed.apply_to(&mut config);
             for module in [Module::AdaptiveCwnd, Module::Pacing] {
                 config.enabled_modules.retain(|m| *m != module);
                 assert_eq!(config.kernel_config().loss_inflation_max_permille, 100);
                 config.enabled_modules.push(module);
-                assert_eq!(config.kernel_config().loss_inflation_max_permille, 0);
+                assert_eq!(config.kernel_config().loss_inflation_max_permille, 200);
             }
             config.fixed_100_mbps = false;
             assert_eq!(tuning, ModuleTuningConfig::from_config(&config));
@@ -2307,17 +2307,12 @@ mod tests {
         let legacy = template.replace("fixed_100_mbps = false\n", "");
         let previous = template
             .replace("fixed_100_mbps", "fixed_120_mbps")
-            .replace("fixed_loss_inflation_max_ratio = 0.10", "");
+            .replace("fixed_loss_inflation_max_ratio = 0.0", "");
         let custom = template.replace(
-            "fixed_loss_inflation_max_ratio = 0.10",
+            "fixed_loss_inflation_max_ratio = 0.0",
             "fixed_loss_inflation_max_ratio = 0.20",
         );
-        for (input, expected) in [
-            (template, 100),
-            (&legacy, 100),
-            (&previous, 100),
-            (&custom, 200),
-        ] {
+        for (input, expected) in [(template, 0), (&legacy, 0), (&previous, 0), (&custom, 200)] {
             let enabled = edit("true", input);
             let config = SkylineConfig::from_toml(&enabled).unwrap();
             assert!(config.fixed_100_mbps);

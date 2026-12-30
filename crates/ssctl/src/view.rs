@@ -1032,6 +1032,10 @@ fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, f
         if !status.fixed_100_mbps {
             return;
         }
+        if loss_ceiling_percent(tuning) == 0.0 {
+            page.row(Mark::Off, "loss compensation", "disabled (ceiling 0%)");
+            return;
+        }
         page.row(
             if loss_compensation(status) {
                 mark
@@ -1918,6 +1922,9 @@ mod tests {
         let disabled = status(&theme, &reply(uncompensated.clone(), None));
         assert!(!disabled.contains("plus loss compensation"));
         assert!(disabled.contains(&format!("{} M3 loss-classifier", theme.mark(Mark::Off))));
+        assert!(
+            flows(&theme, &reply(uncompensated.clone(), None)).contains("disabled (ceiling 0%)")
+        );
         uncompensated.fixed_100_mbps = false;
         let adaptive = reply(uncompensated.clone(), None);
         assert!(status(&theme, &adaptive)

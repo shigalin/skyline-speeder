@@ -237,7 +237,7 @@ the same configuration template.
 |---|---|
 | (no arguments) | Installs the latest release's artifact when this host can run the released binaries; otherwise prints the reason and switches to a source build (section 2.1) |
 | `--source` | Builds from this source tree unconditionally |
-| `--fixed-100` | Persist `fixed_100_mbps = true`. Requires a supporting build. With adaptive-cwnd and pacing active, target 100 Mbps per TCP connection, plus loss compensation with loss-classifier, without backing off below that, including on CE. Socket, configuration and TCP limits still apply. |
+| `--fixed-100` | Persist `fixed_100_mbps = true`. Requires a supporting build. With adaptive-cwnd and pacing active, target 100 Mbps per TCP connection without backing off below that, including on CE. Loss compensation is optional and off by default. Socket, configuration and TCP limits still apply. |
 | `--no-fixed-100` | Restore adaptive mode, the default when neither spelling of the mode switch is present. |
 | `--prebuilt` | Installs only the published artifact: when this host cannot run it, aborts before the first step with `error --prebuilt/--release cannot install here: <reason>` and does not switch to a build |
 | `--release <tag>` | Like `--prebuilt`, pinned to that version (also the way to go back to an older version, section 10.3) |
@@ -258,8 +258,9 @@ checkout if the published artifact predates them. Verify the mode with
 Run `sudo ssctl mode fixed-100` or
 `sudo ssctl mode adaptive` to switch and persist the mode without an
 installer or restart. Existing connections adopt the change at the next
-round. The command saves only the mode. Fixed mode keeps compensating
-through queueing, up to 111.1 Mbps at the default loss ceiling of 0.10.
+round. The command saves only the mode. Fixed-mode loss compensation defaults to
+off, including when `fixed_loss_inflation_max_ratio` is absent. With `loss-classifier`
+on, an explicit ceiling of 0.10 allows up to 111.1 Mbps even during queueing.
 An ECN CE mark sampled at a round boundary pauses compensation for that round.
 Adaptive mode suspends pacing compensation when the guardrail fires. Its loss
 ceiling is 0.10 in the templates and zero when omitted. Ordinary upgrades keep saved values.
@@ -1058,6 +1059,9 @@ After the upgrade:
   `status.fixed_loss_inflation_max_ratio`. The 0.6.4 reply only has the adaptive ceiling in
   `status.module_tuning.loss_inflation_max_ratio`. To keep both ceilings across restarts,
   set `loss_inflation_max_ratio` and `fixed_loss_inflation_max_ratio` in `[loss_classifier]`.
+  An upgrade preserves an explicit fixed ceiling, including 0.10 saved by v0.6.5.
+  Set only `fixed_loss_inflation_max_ratio = 0.0` and restart to disable fixed-mode
+  compensation while keeping the other settings.
 - The summary shows `upgraded <old> -> <new>`, or `downgraded <old> -> <new>` when going back to an older
   version (binaries v0.2.0 and earlier have no `--version` and show
   `from a release without --version (v0.2.0 or older)`); confirm with the criteria of section 0.2 that the new

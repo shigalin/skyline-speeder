@@ -50,7 +50,7 @@ guardrail_gain = 0.8
 [loss_classifier]
 # Loss ceilings for the adaptive and fixed send paths, respectively.
 loss_inflation_max_ratio = 0.10
-fixed_loss_inflation_max_ratio = 0.10
+fixed_loss_inflation_max_ratio = 0.0
 
 # [rack_tuning] must stay commented out in its entirety: on this guest the
 # experiment matrix (infra/apply-guest-profile.sh) sets tcp_recovery,

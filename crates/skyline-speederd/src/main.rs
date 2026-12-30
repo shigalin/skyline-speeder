@@ -3003,7 +3003,7 @@ mod tests {
         }
         let loss = &daemon.config.loss_classifier;
         assert_eq!(loss.loss_inflation_max_ratio, 0.10);
-        assert_eq!(loss.fixed_loss_inflation_max_ratio, 0.10);
+        assert_eq!(loss.fixed_loss_inflation_max_ratio, 0.0);
 
         // Commands that are safe in either mode still work, without a status.
         let reset = ask(
@@ -3016,12 +3016,21 @@ mod tests {
         // A client that knows the mode is served in full.
         let mut marked = tune;
         marked["supports_fixed_100"] = true.into();
-        let tuned = ask(&mut daemon, marked);
+        let tuned = ask(&mut daemon, marked.clone());
         assert!(tuned.ok, "{}", tuned.message);
         assert!(tuned.status.expect("a status").fixed_100_mbps);
         let loss = &daemon.config.loss_classifier;
         assert_eq!(loss.loss_inflation_max_ratio, 0.10);
         assert_eq!(loss.fixed_loss_inflation_max_ratio, 0.3);
+
+        // An omitted flag carries the adaptive default on the wire.
+        marked["config"]["loss_inflation_max_ratio"] = 0.10.into();
+        marked["use_fixed_loss_default"] = true.into();
+        let result = ask(&mut daemon, marked);
+        assert!(result.ok, "{}", result.message);
+        let loss = &daemon.config.loss_classifier;
+        assert_eq!(loss.fixed_loss_inflation_max_ratio, 0.0);
+        assert_eq!(loss.loss_inflation_max_ratio, 0.10);
 
         // Adaptive mode means the same to both generations.
         daemon.config.fixed_100_mbps = false;

@@ -84,7 +84,7 @@ sudo ./install.sh --reset-tuning     # installer ou mettre à niveau avec les va
 sudo ./install.sh --uninstall --restore-pre-install   # désinstaller et restaurer le contrôle de congestion et la qdisc d'avant l'installation
 ```
 
-Le mode adaptatif est actif par défaut. Avec `adaptive-cwnd` et `pacing`, `--fixed-100` vise 100 Mbit/s par connexion. En mode fixe, `loss-classifier` continue à compenser les pertes malgré la file d’attente. Une nouvelle marque ECN CE suspend la compensation pour un tour. Par défaut, les deux modes compensent jusqu’à 10 % de pertes. Avec ce réglage, le débit cible en mode fixe peut atteindre 111,1 Mbit/s. Les plafonds restent en vigueur. Les mises à jour conservent ce choix. Vérifiez le mode avec `ssctl status`.
+Le mode adaptatif est actif par défaut. Avec `adaptive-cwnd` et `pacing`, `--fixed-100` vise 100 Mbit/s par connexion. Par défaut, la compensation des pertes est désactivée en mode fixe et plafonnée à 10 % en mode adaptatif. Pour l’activer en mode fixe, activez `loss-classifier` et donnez à `fixed_loss_inflation_max_ratio` une valeur supérieure à zéro. Les plafonds restent en vigueur. Les mises à jour conservent ce choix. Vérifiez le mode avec `ssctl status`.
 
 Pour mettre à jour, relancez l'installateur : il draine les flux en cours pendant 60 secondes au maximum, puis rattache `skyline_cc`. Une nouvelle installation utilise `cruise_pacing_gain = 1.10`. La mise à niveau conserve vos réglages par défaut. Avec `--reset-tuning`, l’installateur sauvegarde le fichier avant toute modification des réglages et applique les valeurs par défaut de la version cible.
 

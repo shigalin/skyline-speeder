@@ -16,7 +16,7 @@ prr_pacing_enabled = true
 auto_pacing_enabled = true
 # Opt in only with adaptive-cwnd and pacing. Target 100 Mbps per connection,
 # subject to hard caps, without bandwidth estimation or automatic backoff.
-# loss-classifier raises it according to fixed_loss_inflation_max_ratio.
+# Set a positive fixed_loss_inflation_max_ratio to enable loss compensation.
 fixed_100_mbps = false
 # Congestion control for new connections whenever skyline_cc is not attached:
 # every enable writes it before the attach, and `ssctl drain` and the enable
@@ -161,9 +161,9 @@ guardrail_gain = 0.8
 # that upper loss bound with headroom for the retransmission overhead).
 # Omitting this key disables adaptive compensation in legacy files.
 loss_inflation_max_ratio = 0.10
-# Fixed mode keeps compensating through queueing. A fresh CE mark pauses
-# compensation for that round. The default ceiling allows up to 111.1 Mbps.
-fixed_loss_inflation_max_ratio = 0.10
+# Fixed-mode compensation is off by default. With a positive ceiling,
+# compensation continues through queueing and pauses on a fresh CE mark.
+fixed_loss_inflation_max_ratio = 0.0
 
 # [rack_tuning]
 # Defaults for the global RACK sysctls. Empty / the whole section left out =

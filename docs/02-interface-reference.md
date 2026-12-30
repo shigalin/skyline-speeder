@@ -98,9 +98,11 @@ the retained file. Check both files before restarting.
 ### 2.3 Online tuning of the M2/M3/M4 coefficients
 
 `--loss-inflation-max-ratio` sets the ceiling for the active path. The daemon
-keeps the other path's value for the next switch. Both modes default to 0.10.
+keeps the other path's value for the next switch. The flag defaults to 0.10
+in adaptive mode and 0.0 in fixed mode.
 When the flag is omitted, `ssctl` sends 0.10 with `use_fixed_loss_default: true`
-so the daemon can select its fixed default at apply time. An explicit value,
+for compatibility with older daemons. The current daemon substitutes 0.0
+only when fixed pacing is active at apply time. An explicit value,
 including zero, applies unchanged. Fixed mode requires `supports_fixed_100: true`.
 Reset restores both file values.
 
@@ -467,7 +469,8 @@ the new daemon also upgraded a custom object.
 `fixed_100_mbps = true` and both `adaptive-cwnd` and `pacing` are enabled, each
 connection targets 100 Mbps (12,500,000 bytes/s). The configured and socket
 rate caps may lower this value. A higher cap cannot raise the target. With
-`loss-classifier` on, the target is multiplied by `1/(1-p)` before the caps, with the
+`loss-classifier` on and a positive fixed loss ceiling, the target is multiplied
+by `1/(1-p)` before the caps, with the
 measured loss rate p limited by `fixed_loss_inflation_max_ratio`. The
 window follows two smoothed RTTs at the capped rate after the initial window,
 subject to the configured packet limits and the kernel window clamp.
@@ -475,14 +478,14 @@ The receiver window and TCP recovery still constrain actual delivery.
 
 The adaptive gain, bandwidth filter and compensation withdrawal descriptions below
 apply to the model-based paths. In fixed-rate mode the sender skips delivery
-rate estimation and maintains compensation through queueing. A fresh CE mark
+rate estimation and maintains any enabled compensation through queueing. A fresh CE mark
 pauses compensation for that round. See section 6 of `03-design.md`.
 
 | Field | Type | Description | Online override |
 |---|---|---|---|
 | `generation` | u32 | Configuration generation counter, must be non-zero; incremented on a change of send mode and automatically by every `enable`, `disable`, `set-`/`reset-module-config` and `set-`/`reset-rack-rto` (the DSCP marking and first-flight redundancy commands do not increment it: their configurations carry no generation number). The BPF side uses it to mark which generation of the configuration each connection is using (the old and new generations in type 11 events); preventing reads of half-old, half-new configuration relies on a separate sequence number, see `docs/03-design.md` section 11 | No (maintained internally) |
 | `enabled_modules` | string[] | The subset of M1-M4 modules enabled at startup, with values `early-loss`/`adaptive-cwnd`/`loss-classifier`/`pacing` | Yes (`ssctl enable`) |
-| `fixed_100_mbps` | bool | Opt in to 100 Mbps per TCP connection with M2 and M4, plus loss compensation with M3. Defaults to `false` when absent. Independent of the 17 tuning fields. | Yes, `ssctl mode` also saves the choice. Restart after manual edits. |
+| `fixed_100_mbps` | bool | Opt in to 100 Mbps per TCP connection with M2 and M4, with optional loss compensation from M3. Defaults to `false` when absent. Independent of the 17 tuning fields. | Yes, `ssctl mode` also saves the choice. Restart after manual edits. |
 | `prr_pacing_enabled` | bool | Switch for the framework-level PRR reimplementation, independent of the four modules above -- in effect by default even when `enabled_modules` is empty (it corrects the problem that "bypassing the kernel's PRR leaves the baseline no longer like-for-like"; it is not an optional feature). With M2 on this path is never executed | Yes (`set-module-config`) |
 | `auto_pacing_enabled` | bool | The pacing rate cap used when M4 is off, equivalent to the kernel's default behaviour; an independent switch, with the same semantics as above | Yes (`set-module-config`) |
 | `fallback_cc` | string | Name of the congestion control algorithm new connections use when `skyline_cc` is not enabled or has been removed (written before every attach by enable, by `ssctl drain` and by the enable unit's ExecStop); must be an algorithm registered in the kernel, or a module `tcp_<name>` the kernel can load automatically, and must not be `skyline_cc` (drain writes it first and then unregisters skyline_cc; rejected from 0.5.2 on). The template value is `cubic`; `install.sh` substitutes the algorithm chosen by the boot-time sysctl configuration, in a configuration it creates and on every later run while the value is still its own choice -- a value set by hand is kept (see `DEPLOY.md` section 2.4) | No |
@@ -516,7 +519,7 @@ small gain.
 
 | Field | Type | Description |
 |---|---|---|
-| `fixed_loss_inflation_max_ratio` | f64 | Fixed-mode loss ceiling, 0.0–0.5. Defaults to 0.10, allowing 111.1 Mbps before hard caps. Zero disables compensation. |
+| `fixed_loss_inflation_max_ratio` | f64 | Fixed-mode loss ceiling, 0.0–0.5. Defaults to 0.0 (off) in both templates and when omitted. An explicit 0.10 allows up to 111.1 Mbps before hard caps. |
 | `loss_inflation_max_ratio` | f64 | Adaptive loss ceiling, 0.0–0.5. Templates and the CLI default to 0.10. Omitting the key from the file preserves the legacy value of zero. The cwnd/pacing targets are scaled up by `1/(1-measured loss rate)` to offset the underestimate of the "acknowledged rate" that loss causes, and this field caps that scale factor; `0.0` = no compensation, the factor is always 1.0. With M2 on in CRUISE, the excess above 1.0 is withdrawn in 16 steps. A measured round below 95% of either the previous or the updated estimate, or an estimate increase above 5%, restores the full factor. With `bw_window_rtts = 1`, any drop below the previous estimate also restores it (`docs/03-design.md` section 7) |
 
 ### 6.4 `[rack_tuning]` (M1 tier-1, global sysctl defaults)
@@ -612,7 +615,7 @@ The `skyline_cc` module switches are a 32-bit mask on the BPF side:
 | 3 | `PACING` | M4 active pacing |
 | 4 | `PRR` | Framework-level PRR reimplementation, an independent switch (see `prr_pacing_enabled`) |
 | 5 | `AUTO_PACING` | The equivalent pacing cap when M4 is off, an independent switch (see `auto_pacing_enabled`) |
-| 7 | `FIXED_100_MBPS` | Use the fixed 100 Mbps target when both bits 1 and 3 are set. Bit 2 adds loss compensation. Controlled by `fixed_100_mbps`. |
+| 7 | `FIXED_100_MBPS` | Use the fixed 100 Mbps target when both bits 1 and 3 are set. Bit 2 enables compensation when the fixed loss ceiling is positive. Controlled by `fixed_100_mbps`. |
 
 ## 8. Event codes and counters
 

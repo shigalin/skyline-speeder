@@ -110,7 +110,7 @@ The shipped defaults are tuned values; **most deployments should change nothing.
 |---|---|---|---|
 | [skyline_cc and its modules](#modules) | on, for every new TCP connection | sets window and pacing from measured bandwidth | `ssctl enable`, `ssctl drain` |
 | [Coefficients](#coefficients) | tuned values | baseline gains, adaptive CRUISE allowance, guardrail, caps and startup behaviour. The kernel can impose a lower window cap. | `ssctl set-module-config` |
-| [Fixed rate](#fixed-rate) | off | targets 100 Mbps per TCP connection with M2 and M4 enabled, plus loss compensation with M3. `ssctl flows` lists all 17 configured tuning values separately. | `ssctl mode fixed-100` or `ssctl mode adaptive`. At install time use `--fixed-100` or `--no-fixed-100`. |
+| [Fixed rate](#fixed-rate) | off | targets 100 Mbps per TCP connection with M2 and M4 enabled. M3 compensation is off by default in fixed mode. `ssctl flows` lists all 17 configured tuning values separately. | `ssctl mode fixed-100` or `ssctl mode adaptive`. At install time use `--fixed-100` or `--no-fixed-100`. |
 | [First-flight redundancy](#first-flight-redundancy) | on | sends each connection's handshake and first 64 KiB twice | `ssctl set-redundancy` |
 | [Drift guard](#drift-guard) | on, every 5 s | keeps skyline_cc and `fq` in place | `[guard]` |
 | [Send buffer ceiling](#send-buffer-ceiling) | at least 64 MiB while attached | raises the most a TCP socket may buffer for sending | `[guard] tcp_wmem_max` |
@@ -156,12 +156,12 @@ including on severe queueing or CE. Slower links can see substantial queueing,
 retransmissions and stalls. The rate remains subject to hard caps.
 
 Retransmissions use the same budget, so a flat 100 Mbps delivers less than that
-on a lossy path. With `loss-classifier` on, the default, the sender raises the
-rate by 1 / (1 − p) for a measured loss rate p. The fixed-mode ceiling of 0.10
-allows up to 111.1 Mbps by default. Compensation continues even with severe
-queueing. A fresh ECN CE mark pauses it for one round. If compensation adds
-retransmissions without improving delivery, turn it off with
-`ssctl disable --module loss-classifier`.
+on a lossy path. Fixed-mode loss compensation defaults to off. To enable it,
+keep `loss-classifier` on and set `fixed_loss_inflation_max_ratio` above zero.
+The sender multiplies its target by 1 / (1 − p), where p is the measured loss
+rate capped at that value. A ceiling of 0.10 allows up to 111.1 Mbps even with
+severe queueing. A fresh ECN CE mark pauses compensation for one round.
+Set the fixed ceiling to zero to disable compensation only in fixed mode.
 
 `sudo ssctl mode fixed-100` or `sudo ssctl mode adaptive`
 saves only this switch and applies it without reinstalling or restarting. Existing connections
@@ -186,7 +186,7 @@ Seventeen parameters change online with `ssctl set-module-config`, no restart. E
 | pacing rate | `--cruise-pacing-gain 1.10` `--startup-gain 3.0` `--max-pacing-mbps 1200` | The sending rate as a multiple of measured bandwidth in CRUISE and in STARTUP (the STARTUP gain applies to the window too), and a cap per connection in Mbit/s |
 | congestion window | `--initial-cwnd-packets 100` `--min-cwnd-packets 32` `--max-cwnd-packets 50000` `--cruise-inflight-gain 3.0` | The initial window (0 keeps the kernel's own), the window's floor and ceiling in packets, and how much may be in flight in CRUISE, as a multiple of bandwidth × base RTT |
 | queue guardrail | `--max-queue-delay-ms 70` `--max-queue-delay-ratio 0.6` `--guardrail-gain 0.8` | Delay above the larger of 70 ms and 0.6 × base RTT, or a fresh ECN CE mark, selects the guardrail baseline. Persistent queueing with low delivery can temporarily limit the window. Recovery probes lift that limit only after two measured rounds confirm improvement. Gains of 0 and 1 only cancel the boost |
-| loss compensation | `--loss-inflation-max-ratio 0.10` | The multiplier 1 / (1 − p) reaches 1.111× at the default loss ceiling in both modes. With adaptive cwnd in CRUISE, compensation tapers off and returns in full if delivery falls below 95% of either the previous or the updated estimate, or if the estimate grows by more than 5%. With a one-round window, any drop below the previous estimate restores compensation |
+| loss compensation | `--loss-inflation-max-ratio` (adaptive 0.10, fixed 0.0) | The multiplier 1 / (1 − p) reaches 1.111× at the default adaptive loss ceiling. With adaptive cwnd in CRUISE, compensation tapers off and returns in full if delivery falls below 95% of either the previous or the updated estimate, or if the estimate grows by more than 5%. With a one-round window, any drop below the previous estimate restores compensation |
 | bandwidth estimate | `--bw-window-rtts 12` `--min-rtt-window-s 30` | The filter tracks peak delivery over 12 measured rounds and the base RTT over 30 s. If the base RTT rises while the guardrail is active, the estimate is limited to the peak of the current flight and the last three measured rounds. With an active slowdown, cwnd growth also stays limited until the estimate settles for a full window without a clamp |
 | startup exit | `--startup-growth-ratio 0.20` `--startup-plateau-rtts 10` | STARTUP ends when the count reaches 10. A measured round with less than 20% growth adds one. Growth of at least 20% resets the count. A guardrail trip adds five after that check. Consecutive trips, a fresh ECN CE mark or queueing above twice the threshold end STARTUP immediately. Application-limited rounds skip the growth check |
 | framework switches | `--disable-prr-pacing` `--disable-auto-pacing` | Used only with `adaptive-cwnd` or `pacing` off, to make that path behave like the kernel's own; leave them on |

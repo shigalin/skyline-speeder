@@ -260,9 +260,10 @@ spurious reduction. TCP retains its receiver window, retransmission timers
 and recovery rules. A pacing budget does not guarantee payload throughput.
 
 Retransmissions are paced out of the same budget, so at loss rate p a flat
-100 Mbps delivers at most 100 × (1 − p). With M3 on, fixed mode uses
-1 / (1 − p), with p capped by `fixed_loss_inflation_max_ratio` (default 0.10).
-In whole permille that gives up to 111.1 Mbps before hard caps. Queue delay alone never removes
+100 Mbps delivers at most 100 × (1 − p). Fixed-mode loss compensation defaults to
+off (`fixed_loss_inflation_max_ratio = 0.0`). With M3 on and a positive ceiling,
+the multiplier is 1 / (1 − p), with p capped by that ceiling. For example, 0.10
+allows up to 111.1 Mbps before hard caps. Queue delay alone never removes
 the compensation. A fresh ECN CE mark sampled at a round boundary sets the factor to 1 for that round.
 Fixed mode has no delivery estimate for the gradual withdrawal in section 7.
 Compensation can therefore increase retransmissions at a congested bottleneck.

@@ -56,7 +56,7 @@ enum Command {
     /// Switch the send mode online and save it across restarts.
     ///
     /// Fixed 100 Mb/s requires adaptive-cwnd and pacing. Loss compensation
-    /// defaults to a 10% loss ceiling in both modes.
+    /// defaults to off in fixed mode and a 10% ceiling in adaptive mode.
     #[command(visible_alias = "set-mode")]
     Mode {
         #[arg(value_enum)]
@@ -199,7 +199,7 @@ enum Command {
         #[arg(long, default_value_t = 0.8, value_parser = finite)]
         guardrail_gain: f64,
         /// Loss ceiling for the active send mode. Zero disables compensation.
-        /// Defaults to 0.10 in both modes.
+        /// Defaults to 0 in fixed mode and 0.10 in adaptive mode.
         #[arg(long, value_parser = finite)]
         loss_inflation_max_ratio: Option<f64>,
         /// Turn off the PRR-style continuous recovery-phase rate limiting

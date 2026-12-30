@@ -4911,7 +4911,7 @@ if [ "$(status_value fixed_100_mbps)" = true ]; then
     printf '   Use --no-fixed-100 on install or upgrade to restore adaptive mode.\n' >&3
     if [ "$(status_value enabled)" = true ] &&
        [[ "$STATUS_JSON" == *'"adaptive-cwnd"'* && "$STATUS_JSON" == *'"pacing"'* ]]; then
-        knob --loss-inflation-max-ratio loss_inflation_max_ratio "fixed-mode default 0.10, up to +11.1%"
+        knob --loss-inflation-max-ratio loss_inflation_max_ratio "fixed-mode loss ceiling (0 disables compensation)"
     else
         printf '   Fixed pacing is inactive. Check attachment and modules with %s status.\n' "$SSCTL_CMD" >&3
     fi

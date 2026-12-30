@@ -84,7 +84,7 @@ sudo ./install.sh --reset-tuning     # 安裝或升級時，套用目標版本�
 sudo ./install.sh --uninstall --restore-pre-install   # 解除安裝，並還原安裝前的壅塞控制與 qdisc
 ```
 
-預設使用自適應模式。啟用 `adaptive-cwnd` 和 `pacing` 後，`--fixed-100` 將每條連線的目標設為 100 Mbps。啟用 `loss-classifier` 時，固定模式在排隊時持續補償封包遺失，收到新的 ECN CE 標記時暫停該輪補償。兩種模式的封包遺失補償上限預設均為 10%，可分別調整。依預設值計算，固定模式的傳送目標最高為 111.1 Mbps。硬性上限仍生效。升級保留所選模式，可用 `ssctl status` 查看。
+預設使用自適應模式。啟用 `adaptive-cwnd` 和 `pacing` 後，`--fixed-100` 將每條連線的目標設為 100 Mbps。固定模式預設不補償封包遺失，自適應模式的補償上限預設為 10%。若要開啟固定模式的補償，請啟用 `loss-classifier` 並將 `fixed_loss_inflation_max_ratio` 設為大於 0 的值。硬性上限仍生效。升級保留所選模式，可用 `ssctl status` 查看。
 
 升級只要再跑一次安裝腳本：它會先讓現有連線排空（最多等 60 秒），再重新掛載 `skyline_cc`。 全新安裝時，巡航傳送增益預設為 `cruise_pacing_gain = 1.10`。升級時預設保留原有參數。加上 `--reset-tuning` 可套用目標版本的預設參數，設定有變更時會先備份。
 

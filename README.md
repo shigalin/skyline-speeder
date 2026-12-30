@@ -84,7 +84,7 @@ sudo ./install.sh --reset-tuning     # install or upgrade with the target versio
 sudo ./install.sh --uninstall --restore-pre-install   # remove, and put back the congestion control and qdisc from before
 ```
 
-Adaptive mode is the default. With both `adaptive-cwnd` and `pacing` enabled, `--fixed-100` targets 100 Mbps per connection. With `loss-classifier` on, compensation continues through queueing and pauses for a round on a fresh ECN CE mark. Both modes default to a 10% loss ceiling. At this setting, fixed mode can send up to 111.1 Mbps. Hard caps still apply. Upgrades keep the selected mode. Check it with `ssctl status`.
+Adaptive mode is the default. With both `adaptive-cwnd` and `pacing` enabled, `--fixed-100` targets 100 Mbps per connection. Loss compensation defaults to off in fixed mode and a 10% ceiling in adaptive mode. To enable it in fixed mode, keep `loss-classifier` on and set `fixed_loss_inflation_max_ratio` above zero. Hard caps still apply. Upgrades keep the selected mode. Check it with `ssctl status`.
 
 To upgrade, run the installer again. It drains live flows for up to 60 seconds and attaches `skyline_cc` again. Fresh installs use `cruise_pacing_gain = 1.10`. Upgrades keep your tuning by default. Use `--reset-tuning` to back up a changed configuration and apply the target version’s tuning defaults.
 

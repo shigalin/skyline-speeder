@@ -84,7 +84,7 @@ sudo ./install.sh --reset-tuning     # 安装或升级时，采用目标版本�
 sudo ./install.sh --uninstall --restore-pre-install   # 卸载，并恢复安装前的拥塞控制和 qdisc
 ```
 
-默认使用自适应模式。启用 `adaptive-cwnd` 和 `pacing` 后，`--fixed-100` 将每条连接的目标设为 100 Mbps。启用 `loss-classifier` 时，固定模式在排队时持续补偿丢包，收到新的 ECN CE 标记时暂停当轮补偿。两种模式的丢包补偿上限默认均为 10%，可分别调整。按默认值计算，固定模式的发送目标最高为 111.1 Mbps。硬上限仍生效。升级保留所选模式，运行 `ssctl status` 查看。
+默认使用自适应模式。启用 `adaptive-cwnd` 和 `pacing` 后，`--fixed-100` 将每条连接的目标设为 100 Mbps。固定模式默认不补偿丢包，自适应模式的丢包补偿上限默认为 10%。如需开启固定模式补偿，请启用 `loss-classifier` 并将 `fixed_loss_inflation_max_ratio` 设为大于 0 的值。硬上限仍生效。升级保留所选模式，运行 `ssctl status` 查看。
 
 升级只需再跑一次安装脚本：它会先让现有连接排空（最多等 60 秒），再重新挂载 `skyline_cc`。 全新安装时，巡航发送增益默认为 `cruise_pacing_gain = 1.10`。升级默认保留原有调参值。加上 `--reset-tuning` 可采用目标版本的默认调参值，配置有变化时会先备份。
 
