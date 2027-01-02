@@ -9,7 +9,7 @@ VMLINUX_H := bpf/include/vmlinux.h
 BPF_SOURCES := bpf/skyline_cc.bpf.c bpf/skyline_policy.bpf.c bpf/skyline_tc.bpf.c
 BPF_OBJECTS := $(patsubst bpf/%.bpf.c,$(BPF_DIR)/%.bpf.o,$(BPF_SOURCES))
 
-.PHONY: all bpf rust venv check test clean
+.PHONY: all bpf rust venv check test test-cc clean
 
 all: bpf rust
 
@@ -75,6 +75,14 @@ $(BPF_DIR)/%.bpf.o: bpf/%.bpf.c bpf/include/skyline_abi.h $(VMLINUX_H) $(COMPAT_
 		-I bpf/include -c $< -o $@
 
 bpf: $(BPF_OBJECTS)
+
+# Linux host replay of the congestion-control callback with simulated
+# socket storage and kernel helpers.
+test-cc: $(VMLINUX_H)
+	@mkdir -p build
+	$(BPF_CLANG) -O2 -ffunction-sections -Wl,--gc-sections -I bpf/include -I bpf \
+		tests/cc_recovery.c -o build/cc-recovery
+	build/cc-recovery
 
 rust:
 	cargo build --workspace

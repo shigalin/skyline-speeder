@@ -262,8 +262,10 @@ round. The command saves only the mode. Fixed-mode loss compensation defaults to
 off, including when `fixed_loss_inflation_max_ratio` is absent. With `loss-classifier`
 on, an explicit ceiling of 0.10 allows up to 111.1 Mbps even during queueing.
 An ECN CE mark sampled at a round boundary pauses compensation for that round.
-Adaptive mode suspends pacing compensation when the guardrail fires. Its loss
-ceiling is 0.10 in the templates and zero when omitted. Ordinary upgrades keep saved values.
+Adaptive mode uses a baseline loss ceiling of 0.10 in the templates and zero when omitted.
+With M2, M3 and M4 enabled and `bw_window_rtts > 3`, CRUISE can temporarily raise a lower
+positive ceiling to 0.45. A guardrail trip ends the trial and suspends pacing compensation.
+Zero disables both. Ordinary upgrades keep saved values.
 
 The former `fixed_120_mbps` configuration key and `fixed-120` command spelling
 remain aliases for fixed 100 Mbps with this build. Existing files keep their
@@ -292,10 +294,10 @@ or an incompatible CC ABI stops the upgrade. Repair the custom directory
 before retrying. When targeting an older daemon such as v0.6.2, check any
 retained objects separately. Older verifiers may check only the staged set.
 
-An older ABI 9 object may load in adaptive mode without the current CRUISE
-safeguards. Check `cc_cruise_guards` in `ssctl status --json` after attach.
-Only `true` confirms that the loaded object advertises them. Fixed mode
-separately requires an object that advertises fixed pacing support.
+The ABI 10 daemon rejects ABI 9 congestion-control objects in both modes.
+If you use a separate `runtime.bpf_dir`, update its objects together with the daemon.
+After attach, `cc_cruise_guards: true` in `ssctl status --json` confirms that the
+loaded object advertises the CRUISE safeguards. Fixed mode also requires fixed pacing support.
 
 Before verification, an install creates missing `bpf` and `infra` directories
 under `/opt/skyline-speeder` so the kernel can resolve aliases on reinstall.
@@ -892,7 +894,14 @@ ssctl reset-module-config                            # back to the values in the
 
 ### 8.3 Persistent changes
 
-`ssctl mode` saves the selected send mode automatically. To keep other live
+`ssctl mode` saves the selected send mode automatically. On an enabled host,
+`sudo ssctl enable-retransmits` saves and applies the [retransmission profile](docs/usage.md#persistent-retransmission-copies).
+Upgrade the daemon, client, BPF objects and service unit together. The daemon
+needs write access to the configuration directory, as it does for `ssctl mode`.
+On downgrade, remove `guard.flow_limit` and `redundancy.retransmits` before
+starting a daemon that predates these keys.
+
+To keep other live
 settings across a restart, edit the configuration file:
 
 ```bash

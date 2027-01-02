@@ -33,11 +33,15 @@
  * skyline_set_cwnd_target()/skyline_apply_pacing() use (`guardrail_gain_permille`),
  * and, for sustained low delivery, temporarily limiting cwnd.
  */
-#define SKYLINE_ABI_VERSION 9
+#define SKYLINE_ABI_VERSION 10
 /* Slots in skyline_flow_state.bw_samples, and so the largest bw_window_rtts.
  * 20 since ABI 9: rounds became about one RTT long there instead of about two,
  * and the window kept its length in round trips by doubling its round count
- * (the shipped 6 became 12; the test bed's 10 became 20).
+ * (the shipped 6 became 12; the test bed's 10 became 20). ABI 10 adds
+ * per-round receive-window stall latching, bounded hold counters, the
+ * loss-compensation trial state and the app-limited raise to
+ * skyline_flow_state while keeping skyline_config and skyline_metrics
+ * byte-identical.
  */
 #define SKYLINE_BW_SAMPLES 20
 #define SKYLINE_EVENT_RING_SIZE (1U << 20)
@@ -175,7 +179,9 @@ struct skyline_config {
      * bw_bps's systematic under-provisioning at measured loss rate p
      * (bw_bps is a *delivered*-rate filter, so it reads link_rate*(1-p))
      * -- see skyline_loss_inflation_permille()'s doc comment. Ceiling on p is
-     * SKYLINE_LOSS_INFLATION_MAX_PERMILLE, independent of this field. 0 =
+     * SKYLINE_LOSS_INFLATION_MAX_PERMILLE, independent of this field.
+     * Adaptive CRUISE can temporarily raise a lower positive baseline
+     * to 450 permille. 0 =
      * disabled (inflation always exactly 1000 = 1.0x).
      */
     __u32 loss_inflation_max_permille;
@@ -343,6 +349,52 @@ struct skyline_flow_state {
      * guardrail ends that trial immediately. Only set while M2 is on.
      */
     __u32 queue_clamped;
+    /* Nonzero once any ACK in the current delivery round observes unsent
+     * socket data held back by snd_wnd while snd_cwnd still has room.
+     * Latched across the round because tcp_clean_rtx_queue() clears
+     * sacked_out and advances snd_una before cong_control runs on the
+     * cumulative ACK that closes a hole, while tcp_write_xmit() has not
+     * yet refilled snd_nxt. Consumed and reset at new_round.
+     */
+    __u32 round_rwnd_limited;
+    union {
+        /* STARTUP rounds whose low-growth vote or trickle aging was deferred
+         * by round_rwnd_limited. Capped at startup_plateau_rtts and cleared
+         * only on >= startup_growth_permille bandwidth growth. */
+        __u32 startup_hold_rounds;
+        /* CRUISE only. A boundary grants extra loss compensation for one
+         * round. Later ACKs may suppress it but cannot grant it. */
+        __u32 boost_round_allowed;
+    };
+    /* Consecutive rounds whose rwnd-censored trickle peak was kept from
+     * shifting bw_samples[] downward. Capped at bw_window_rtts and reset
+     * once an unconstrained round or a new bandwidth peak lands.
+     */
+    __u32 cruise_rwnd_holds;
+    /* tp->delivered snapshot from the previous round boundary, keeping
+     * per-round delivery deltas independent of loss_rate_ppm accumulation.
+     */
+    __u32 last_round_delivered;
+    /* CRUISE loss compensation above loss_inflation_max_permille: how many of
+     * its 16 steps are withdrawn (16 = none of it applies, as at the start),
+     * and the low-delivery rounds the current trial has used. See
+     * skyline_trial_loss_boost().
+     */
+    __u32 boost_withdrawn;
+    __u32 boost_low_rounds;
+    /* Highest bw_bps since the last trial that failed or the last clamp.
+     * Steps down too small to start a trial one at a time add up against it.
+     */
+    __u64 boost_ref_bps;
+    /* The estimate an app-limited sample last raised bw_bps to, kept apart
+     * from bw_samples[], and the rounds since, measured or not. Ignored once
+     * bw_window_rtts rounds old; 0 = none.
+     */
+    __u64 app_bw_bps;
+    __u32 app_bw_rounds;
+    /* Consecutive low measured CRUISE rounds, separate from the number
+     * of eligible rounds spent trying the extra compensation. */
+    __u32 boost_low_streak;
     /* The flow's own copy of the configuration it runs on, taken by
      * skyline_adopt_config() when the flow starts -- on the ACK that
      * completes the handshake, which reaches cong_control before init, and
@@ -599,6 +651,13 @@ struct skyline_retransmit_dscp_stats {
  * timestamp -- a packet with a socket is never taken for a copy, and a copy
  * is never copied again.
  *
+ * With `retransmits` set, a retransmission past the first `bytes` is copied
+ * too: a lost retransmission costs at least one more RTT, and it holds back
+ * everything behind it in the receive window meanwhile. New data past `bytes`
+ * never is. Off by default: it adds about the loss rate to everything sent,
+ * and it needs the RACK window kept fixed (RedundancyConfig in
+ * crates/skyline-common says why).
+ *
  * Cost: the first `bytes` of every skyline_cc connection a second time -- up to one
  * GSO packet more, since a segment is copied when it starts inside the
  * range -- plus every retransmission of that range and every SYN or SYN-ACK,
@@ -615,7 +674,7 @@ struct skyline_retransmit_dscp_stats {
  * reason as struct skyline_retransmit_dscp_config above: a single
  * fully-overwritten slot that changes at most once per command.
  */
-#define SKYLINE_REDUNDANCY_ABI_VERSION 1
+#define SKYLINE_REDUNDANCY_ABI_VERSION 2
 #define SKYLINE_REDUNDANCY_TAG 0x5d0b1e5dU
 
 struct skyline_redundancy_config {
@@ -623,6 +682,7 @@ struct skyline_redundancy_config {
     __u32 enabled;   /* 0 = off (safe default; also the zero-init value) */
     __u32 bytes;     /* copy segments starting within the first `bytes` sent */
     __u32 delay_us;  /* the copy leaves this long after the original */
+    __u32 retransmits; /* nonzero: copy retransmissions past `bytes` too */
 };
 
 struct skyline_redundancy_stats {
@@ -631,6 +691,7 @@ struct skyline_redundancy_stats {
     __u64 handshakes;    /* subset of packets: SYN-ACKs and SYNs */
     __u64 clone_failed;  /* bpf_clone_redirect() refused -- no copy sent */
     __u64 abi_mismatch;  /* config slot's abi_version didn't match; nothing copied */
+    __u64 retransmits;   /* subset of packets: retransmissions past `bytes` */
 };
 
 #endif

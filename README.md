@@ -84,7 +84,9 @@ sudo ./install.sh --reset-tuning     # install or upgrade with the target versio
 sudo ./install.sh --uninstall --restore-pre-install   # remove, and put back the congestion control and qdisc from before
 ```
 
-Adaptive mode is the default. With both `adaptive-cwnd` and `pacing` enabled, `--fixed-100` targets 100 Mbps per connection. Loss compensation defaults to off in fixed mode and a 10% ceiling in adaptive mode. To enable it in fixed mode, keep `loss-classifier` on and set `fixed_loss_inflation_max_ratio` above zero. Hard caps still apply. Upgrades keep the selected mode. Check it with `ssctl status`.
+Adaptive mode is the default. With both `adaptive-cwnd` and `pacing` enabled, `--fixed-100` targets 100 Mbps per connection. Loss compensation is off by default in fixed mode. To enable it in fixed mode, keep `loss-classifier` on and set `fixed_loss_inflation_max_ratio` above zero. Hard caps still apply. Upgrades keep the selected mode. Check it with `ssctl status`.
+
+In adaptive mode, `loss_inflation_max_ratio` defaults to 0.10 in the supplied configuration. This sets a baseline of 10% packet loss. With ABI 10, CRUISE can temporarily compensate for up to 45% loss when delivery falls and the queue stays short. Set `loss_inflation_max_ratio` to 0 to disable both regular and trial compensation in adaptive mode.
 
 To upgrade, run the installer again. It drains live flows for up to 60 seconds and attaches `skyline_cc` again. Fresh installs use `cruise_pacing_gain = 1.10`. Upgrades keep your tuning by default. Use `--reset-tuning` to back up a changed configuration and apply the target version’s tuning defaults.
 
@@ -101,6 +103,8 @@ sudo ssctl set-module-config --max-pacing-mbps 500   # absolute: every flag left
 ```
 
 Starting with v0.6.4, `ssctl mode` applies and saves the selected mode without a reinstall or restart. When upgrading from an older release, update both binaries and the systemd unit where applicable.
+
+On an enabled host with TC and the fq guard, `sudo ssctl enable-retransmits` applies and saves the following settings together. It duplicates the handshake, the first 64 KiB and all retransmissions with a 10 ms delay, sets `tcp_recovery = 3` for the host and sets `flow_limit = 200` on managed fq queues. Extra retransmission copies are off by default and can increase traffic. Check `ssctl status` and `ssctl flows`.
 
 The shipped defaults are tuned values, and most deployments should change nothing. An `ssctl set-module-config` change lasts until the daemon restarts; to keep it, put it in `/etc/skyline-speeder/speeder.toml`.
 

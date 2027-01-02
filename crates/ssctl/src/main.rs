@@ -53,10 +53,16 @@ enum SendMode {
 #[derive(Debug, Subcommand)]
 enum Command {
     Validate,
+    /// Copy retransmissions and persist the complete profile on an enabled host.
+    ///
+    /// Sets the first-flight range to 64 KiB and delay to 10 ms, writes
+    /// net.ipv4.tcp_recovery=3 globally and sets flow_limit=200 on managed
+    /// fq queues. This can increase traffic. Requires the TC and qdisc guard.
+    EnableRetransmits,
     /// Switch the send mode online and save it across restarts.
     ///
     /// Fixed 100 Mb/s requires adaptive-cwnd and pacing. Loss compensation
-    /// defaults to off in fixed mode and a 10% ceiling in adaptive mode.
+    /// defaults to off in fixed mode and a 10% baseline in adaptive mode.
     #[command(visible_alias = "set-mode")]
     Mode {
         #[arg(value_enum)]
@@ -198,8 +204,9 @@ enum Command {
         /// 0 and 1 are neutral. Otherwise the guarded pacing gain is at most 0.999.
         #[arg(long, default_value_t = 0.8, value_parser = finite)]
         guardrail_gain: f64,
-        /// Loss ceiling for the active send mode. Zero disables compensation.
-        /// Defaults to 0 in fixed mode and 0.10 in adaptive mode.
+        /// Loss ceiling in fixed mode (default 0), baseline in adaptive mode
+        /// (default 0.10). Adaptive CRUISE can temporarily raise a lower
+        /// positive baseline to 0.45. Zero disables all compensation.
         #[arg(long, value_parser = finite)]
         loss_inflation_max_ratio: Option<f64>,
         /// Turn off the PRR-style continuous recovery-phase rate limiting
@@ -259,6 +266,11 @@ enum Command {
         /// behind it).
         #[arg(long, default_value_t = 10)]
         delay_ms: u32,
+        /// Copy every retransmission too, wherever it is in the connection.
+        /// Gains little unless net.ipv4.tcp_recovery has bit 0x2 set
+        /// ([rack_tuning] tcp_recovery = 3).
+        #[arg(long)]
+        retransmits: bool,
     },
     /// Restore [redundancy] to whatever the configuration file declared at
     /// daemon startup (on, unless explicitly configured otherwise).
@@ -280,6 +292,7 @@ fn finite(text: &str) -> Result<f64, String> {
 fn request(command: Command) -> Request {
     match command {
         Command::Validate => Request::Validate,
+        Command::EnableRetransmits => Request::EnableRetransmits,
         Command::Mode { mode } => Request::SetMode {
             fixed_100_mbps: !matches!(mode, SendMode::Adaptive),
         },
@@ -368,11 +381,13 @@ fn request(command: Command) -> Request {
             disable,
             first_kib,
             delay_ms,
+            retransmits,
         } => Request::SetRedundancy {
             config: RedundancyConfig {
                 enabled: !disable,
                 first_kib,
                 delay_ms,
+                retransmits,
             },
         },
         Command::ResetRedundancy => Request::ResetRedundancy,
@@ -572,6 +587,15 @@ mod tests {
     };
 
     #[test]
+    fn persistent_retransmits_has_its_own_request() {
+        let args = Arguments::parse_from(["ssctl", "enable-retransmits"]);
+        assert_eq!(
+            wire_request(args.command).unwrap()["command"],
+            "enable-retransmits"
+        );
+    }
+
+    #[test]
     fn mode_only_sends_the_requested_switch() {
         for (command, mode, key, expected) in [
             ("mode", "fixed-100", "fixed_100_mbps", true),
@@ -736,6 +760,12 @@ mod tests {
             panic!("set-redundancy --disable did not build a SetRedundancy request");
         };
         assert!(!config.enabled);
+
+        let arguments = Arguments::parse_from(["ssctl", "set-redundancy", "--retransmits"]);
+        let Request::SetRedundancy { config } = request(arguments.command) else {
+            panic!("set-redundancy --retransmits did not build a SetRedundancy request");
+        };
+        assert!(config.enabled && config.retransmits);
     }
 
     /// Marking could only be turned off by a restart, or by a reset that

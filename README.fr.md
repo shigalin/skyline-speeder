@@ -84,7 +84,9 @@ sudo ./install.sh --reset-tuning     # installer ou mettre à niveau avec les va
 sudo ./install.sh --uninstall --restore-pre-install   # désinstaller et restaurer le contrôle de congestion et la qdisc d'avant l'installation
 ```
 
-Le mode adaptatif est actif par défaut. Avec `adaptive-cwnd` et `pacing`, `--fixed-100` vise 100 Mbit/s par connexion. Par défaut, la compensation des pertes est désactivée en mode fixe et plafonnée à 10 % en mode adaptatif. Pour l’activer en mode fixe, activez `loss-classifier` et donnez à `fixed_loss_inflation_max_ratio` une valeur supérieure à zéro. Les plafonds restent en vigueur. Les mises à jour conservent ce choix. Vérifiez le mode avec `ssctl status`.
+Le mode adaptatif est actif par défaut. Avec `adaptive-cwnd` et `pacing`, `--fixed-100` vise 100 Mbit/s par connexion. En mode fixe, la compensation des pertes est désactivée par défaut. Pour l’activer en mode fixe, activez `loss-classifier` et donnez à `fixed_loss_inflation_max_ratio` une valeur supérieure à zéro. Les plafonds restent en vigueur. Les mises à jour conservent ce choix. Vérifiez le mode avec `ssctl status`.
+
+En mode adaptatif, la configuration fournie fixe `loss_inflation_max_ratio` à 0.10, ce qui couvre normalement jusqu’à 10 % de pertes de paquets. Avec l’ABI 10, si le débit reçu baisse et que le délai en file d’attente reste faible, CRUISE peut temporairement porter ce seuil à 45 % à titre d’essai. Réglez `loss_inflation_max_ratio` sur 0 pour désactiver à la fois la compensation habituelle et les essais en mode adaptatif.
 
 Pour mettre à jour, relancez l'installateur : il draine les flux en cours pendant 60 secondes au maximum, puis rattache `skyline_cc`. Une nouvelle installation utilise `cruise_pacing_gain = 1.10`. La mise à niveau conserve vos réglages par défaut. Avec `--reset-tuning`, l’installateur sauvegarde le fichier avant toute modification des réglages et applique les valeurs par défaut de la version cible.
 
@@ -101,6 +103,8 @@ sudo ssctl set-module-config --max-pacing-mbps 500   # réglage absolu : toute 
 ```
 
 Depuis la v0.6.4, `ssctl mode` change et enregistre le mode sans réinstallation ni redémarrage. Depuis une version antérieure, mettez d’abord à jour le client, le démon et, le cas échéant, l’unité systemd.
+
+Lorsque l’accélération, TC et la surveillance de fq sont actifs, `sudo ssctl enable-retransmits` applique et enregistre ces réglages. Une copie des paquets de négociation, des 64 premiers Kio et de chaque retransmission part après 10 ms. La commande règle `tcp_recovery` sur `3` pour l’hôte et `flow_limit` sur `200` pour les files fq gérées. La copie des retransmissions est désactivée par défaut et peut augmenter le trafic. Vérifiez avec `ssctl status` et `ssctl flows`.
 
 Les valeurs livrées par défaut sont déjà ajustées : dans la plupart des déploiements, il n'y a rien à modifier. Un changement fait avec `ssctl set-module-config` vaut jusqu'au prochain redémarrage du démon ; pour le rendre permanent, reportez-le dans `/etc/skyline-speeder/speeder.toml`.
 

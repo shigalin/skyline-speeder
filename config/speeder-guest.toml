@@ -48,7 +48,9 @@ cruise_pacing_gain = 1.10
 guardrail_gain = 0.8
 
 [loss_classifier]
-# Loss ceilings for the adaptive and fixed send paths, respectively.
+# Adaptive baseline and fixed ceiling, respectively. With M2, M3 and M4
+# on and bw_window_rtts > 3, adaptive CRUISE can temporarily raise a lower
+# positive baseline to 0.45 on short queues. Zero disables compensation.
 loss_inflation_max_ratio = 0.10
 fixed_loss_inflation_max_ratio = 0.0
 
@@ -75,6 +77,7 @@ fixed_loss_inflation_max_ratio = 0.0
 enabled = true
 first_kib = 64   # 1..=1024
 delay_ms = 10    # 0..=100
+retransmits = false  # see config/speeder.toml before turning it on
 
 # While skyline_cc is enabled, skyline-speederd re-checks every interval_s
 # seconds that the host default congestion control is still skyline_cc and (if
@@ -89,6 +92,9 @@ delay_ms = 10    # 0..=100
 # the kernel default there), the NICs under it are checked instead -- never a
 # VM's tap or a container's veth.
 [guard]
+# Optional packets per flow on every managed fq queue. Omit to leave
+# the kernel or operator limit alone. ssctl enable-retransmits saves 200.
+# flow_limit = 200
 interval_s = 5
 # false leaves every qdisc alone (skyline-speederd then owns only the
 # congestion control and tcp_wmem_max).

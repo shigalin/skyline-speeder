@@ -526,7 +526,7 @@ def redundancy_command(spec):
     """
     if spec is None or not spec.enabled:
         return ["sudo", "ssctl", "set-redundancy", "--disable"]
-    return [
+    command = [
         "sudo",
         "ssctl",
         "set-redundancy",
@@ -535,6 +535,9 @@ def redundancy_command(spec):
         "--delay-ms",
         str(spec.delay_ms),
     ]
+    if spec.retransmits:
+        command.append("--retransmits")
+    return command
 
 
 def apply_redundancy(case, server):

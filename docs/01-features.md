@@ -186,9 +186,9 @@ Seventeen parameters change online with `ssctl set-module-config`, no restart. E
 | pacing rate | `--cruise-pacing-gain 1.10` `--startup-gain 3.0` `--max-pacing-mbps 1200` | The sending rate as a multiple of measured bandwidth in CRUISE and in STARTUP (the STARTUP gain applies to the window too), and a cap per connection in Mbit/s |
 | congestion window | `--initial-cwnd-packets 100` `--min-cwnd-packets 32` `--max-cwnd-packets 50000` `--cruise-inflight-gain 3.0` | The initial window (0 keeps the kernel's own), the window's floor and ceiling in packets, and how much may be in flight in CRUISE, as a multiple of bandwidth × base RTT |
 | queue guardrail | `--max-queue-delay-ms 70` `--max-queue-delay-ratio 0.6` `--guardrail-gain 0.8` | Delay above the larger of 70 ms and 0.6 × base RTT, or a fresh ECN CE mark, selects the guardrail baseline. Persistent queueing with low delivery can temporarily limit the window. Recovery probes lift that limit only after two measured rounds confirm improvement. Gains of 0 and 1 only cancel the boost |
-| loss compensation | `--loss-inflation-max-ratio` (adaptive 0.10, fixed 0.0) | The multiplier 1 / (1 − p) reaches 1.111× at the default adaptive loss ceiling. With adaptive cwnd in CRUISE, compensation tapers off and returns in full if delivery falls below 95% of either the previous or the updated estimate, or if the estimate grows by more than 5%. With a one-round window, any drop below the previous estimate restores compensation |
-| bandwidth estimate | `--bw-window-rtts 12` `--min-rtt-window-s 30` | The filter tracks peak delivery over 12 measured rounds and the base RTT over 30 s. If the base RTT rises while the guardrail is active, the estimate is limited to the peak of the current flight and the last three measured rounds. With an active slowdown, cwnd growth also stays limited until the estimate settles for a full window without a clamp |
-| startup exit | `--startup-growth-ratio 0.20` `--startup-plateau-rtts 10` | STARTUP ends when the count reaches 10. A measured round with less than 20% growth adds one. Growth of at least 20% resets the count. A guardrail trip adds five after that check. Consecutive trips, a fresh ECN CE mark or queueing above twice the threshold end STARTUP immediately. Application-limited rounds skip the growth check |
+| loss compensation | `--loss-inflation-max-ratio` (adaptive 0.10, fixed 0.0) | The multiplier 1 / (1 − p) reaches 1.111× at the default adaptive baseline. With adaptive cwnd in CRUISE, compensation tapers off and returns in full if delivery falls below 95% of either the previous or the updated estimate, or if the estimate grows by more than 5%. With a one-round window, any drop below the previous estimate restores compensation. With M2, M3 and M4 on, a baseline strictly between 0% and 45% and a window above three rounds, adaptive CRUISE may briefly cover additional loss up to 45% after three low measured rounds or a drop of more than 5% from its reference. Only loss above the baseline uses the six-round trial budget |
+| bandwidth estimate | `--bw-window-rtts 12` `--min-rtt-window-s 30` | The filter tracks peak delivery over 12 measured rounds and the base RTT over 30 s. With adaptive cwnd and pacing on, each receive-window stall can pause aging for up to 12 low-delivery rounds. The budget resets after refill even if the application sends only short bursts. If the base RTT rises while the guardrail is active, the estimate is limited to the peak of the current flight and the last three measured rounds. With an active slowdown, cwnd growth also stays limited until the estimate settles for a full window without a clamp |
+| startup exit | `--startup-growth-ratio 0.20` `--startup-plateau-rtts 10` | STARTUP ends when the count reaches 10. A measured round with less than 20% growth adds one. With pacing on, receive-window stalls can defer up to 10 such increments across stalls. Growth of at least 20% resets both counts. A guardrail trip adds five after that check. Consecutive trips, a fresh ECN CE mark or queueing above twice the threshold end STARTUP immediately. Application-limited rounds can reset the count through growth. Only the guardrail can add to it in those rounds |
 | framework switches | `--disable-prr-pacing` `--disable-auto-pacing` | Used only with `adaptive-cwnd` or `pacing` off, to make that path behave like the kernel's own; leave them on |
 
 With adaptive cwnd and pacing enabled, the gains shown by `ssctl flows` are configured baselines.
@@ -225,13 +225,25 @@ The copy leaves 10 ms after the original, held back by `fq`: losses come in burs
 
 ```bash
 sudo ssctl set-redundancy --first-kib 32 --delay-ms 5   # absolute: a flag left out takes its default (64 KiB, 10 ms)
+sudo ssctl set-redundancy --retransmits                 # copy every retransmission as well
 sudo ssctl set-redundancy --disable                     # off
 sudo ssctl reset-redundancy                             # back to [redundancy] in the config file
 ```
 
-In the config file these are `enabled`, `first_kib` (1-1024) and `delay_ms` (0-100; 0 sends the copy right behind the original) under `[redundancy]`. Copying runs only while skyline_cc is attached: `ssctl enable` starts it and `ssctl drain` stops it. It needs `skyline_tc` on an Ethernet `tc_interface`, and without `fq` as the root qdisc the copy leaves at once.
+For the [persistent profile](usage.md#persistent-retransmission-copies), run
+`sudo ssctl enable-retransmits` after enabling Skyline. It enables redundancy,
+sets the range to 64 KiB and delay to 10 ms, copies retransmissions, sets
+`tcp_recovery = 3` and manages `flow_limit = 200` on fq queues. The **DRIFT GUARD**
+section of `ssctl status` shows the live and configured limits when managed.
 
-`ssctl flows` shows it twice. Under *PARAMETERS IN FORCE*, `first-flight copies` says whether it runs: `handshake + first 64 KiB of each connection sent twice, the copy +10 ms`; `configured, not running` when it should run and does not (the TC program is not loaded, or the last `ssctl enable` said why); `stopped by the drain` while a drain waits for skyline_cc's last connections; or `off`. Under *TC EGRESS*, `first-flight copies` says what it has cost since the daemon started: `52,113 sent, 58.2 MiB (9,870 handshakes)` is the number of copies (a GSO packet counts once), their bytes, and how many of them were SYNs or SYN-ACKs. A trailing `N could not be made` counts copies that failed and should never appear.
+**Copying every retransmission** (`--retransmits`, off by default) is for large downloads on a path that loses packets at random. There a lost retransmission costs at least another round trip, and everything behind it waits in the client's receive window meanwhile. With it on, every retransmission of a skyline_cc connection is copied, wherever it is in the connection; new data past the first 64 KiB still goes out once. Two conditions:
+
+- **`net.ipv4.tcp_recovery` needs bit 0x2** (`tcp_recovery = 3` under [`[rack_tuning]`](#global-loss-detection-sysctls), then restart the daemon). When a copy and its original both arrive, the client reports a duplicate; with the kernel's default of 1, the sender takes that for reordering and waits longer before it calls a segment lost, which takes back most of the gain. The setting applies to every TCP connection on the host and keeps that waiting time fixed, so a path that really reorders packets heavily sees more needless retransmissions. Both `ssctl set-redundancy` and `ssctl flows` say so while the bit is missing.
+- **It sends more the more is lost**, about the loss rate on top of everything sent. Leave it off where the loss comes from a full link: the copies add to the congestion.
+
+In the config file these are `enabled`, `first_kib` (1-1024), `delay_ms` (0-100; 0 sends the copy right behind the original) and `retransmits` under `[redundancy]`. Copying runs only while skyline_cc is attached: `ssctl enable` starts it and `ssctl drain` stops it. It needs `skyline_tc` on an Ethernet `tc_interface`, and without `fq` as the root qdisc the copy leaves at once.
+
+`ssctl flows` shows it twice. Under *PARAMETERS IN FORCE*, `first-flight copies` says whether it runs: `handshake + first 64 KiB of each connection sent twice, the copy +10 ms`; `configured, not running` when it should run and does not (the TC program is not loaded, or the last `ssctl enable` said why); `stopped by the drain` while a drain waits for skyline_cc's last connections; or `off`. Under *TC EGRESS*, `first-flight copies` says what it has cost since the daemon started: `52,113 sent, 58.2 MiB (9,870 handshakes)` is the number of copies (a GSO packet counts once), their bytes, and how many of them were SYNs or SYN-ACKs. With `--retransmits`, the first line adds `+ all retransmissions` and the second how many copies were retransmissions past the first 64 KiB. A trailing `N could not be made` counts copies that failed; it should not appear, except with `--retransmits` in a heavy burst of loss, when more copies wait out their delay than `fq` holds for one flow (100 packets by default).
 
 ### Drift guard
 
@@ -322,7 +334,7 @@ A report you decline is discarded, and `--uninstall` removes `/var/lib/skyline-s
 
 ### Keeping a change across restarts
 
-Only `ssctl mode` saves its selection. Other online changes last until a restart or upgrade. To keep one, put it in `/etc/skyline-speeder/speeder.toml` under the flag's name with `_` for `-`: `max_*`, `initial_cwnd_packets`, `min_cwnd_packets`, `prr_pacing_enabled` and `auto_pacing_enabled` at the top level, `loss_inflation_max_ratio` (adaptive) or `fixed_loss_inflation_max_ratio` (fixed) under `[loss_classifier]`, the gains and the bandwidth-estimate settings under `[adaptive_cwnd]`. Then check the file and restart:
+`ssctl mode` and `ssctl enable-retransmits` save their settings. Other online changes last until a restart or upgrade. To keep one, put it in `/etc/skyline-speeder/speeder.toml` under the flag's name with `_` for `-`: `max_*`, `initial_cwnd_packets`, `min_cwnd_packets`, `prr_pacing_enabled` and `auto_pacing_enabled` at the top level, `loss_inflation_max_ratio` (adaptive) or `fixed_loss_inflation_max_ratio` (fixed) under `[loss_classifier]`, the gains and the bandwidth-estimate settings under `[adaptive_cwnd]`. Then check the file and restart:
 
 ```bash
 sudo skyline-speederd --config /etc/skyline-speeder/speeder.toml --validate-only
@@ -358,7 +370,7 @@ From 0.5.0, a misspelt key or one in the wrong section fails `--validate-only`, 
 | coverage | the share of the host's TCP connections that run on skyline_cc |
 | volume | bytes sent and retransmitted by the connections listed, from the kernel's own counters |
 | the table | per connection: RTT, window in packets, the pacing rate skyline_cc set, the kernel's delivery-rate estimate, bytes sent and the retransmitted share of them |
-| PARAMETERS IN FORCE | The [coefficients](#coefficients) or [fixed rate](#fixed-rate) and caps, then the RTO bounds, DSCP marking and first-flight copies. Configured gains retain extra decimal places when needed, so 0.999 remains distinct from 1.00. |
+| PARAMETERS IN FORCE | The [coefficients](#coefficients) or [fixed rate](#fixed-rate) and caps, then the RTO bounds, DSCP marking and first-flight copies. In adaptive mode, the loss compensation row gives the baseline and a note explains when ABI 10 can try up to 45% loss. Configured gains retain extra decimal places when needed, so 0.999 remains distinct from 1.00. |
 | CONFIGURED MODULE TUNING | in fixed mode, all current parameter names and values from `status.module_tuning` |
 | window | the counters below run from the attach |
 | ack decisions | ACKs skyline_cc has acted on |

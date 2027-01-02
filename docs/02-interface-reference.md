@@ -97,9 +97,10 @@ the retained file. Check both files before restarting.
 
 ### 2.3 Online tuning of the M2/M3/M4 coefficients
 
-`--loss-inflation-max-ratio` sets the ceiling for the active path. The daemon
-keeps the other path's value for the next switch. The flag defaults to 0.10
-in adaptive mode and 0.0 in fixed mode.
+`--loss-inflation-max-ratio` sets the adaptive baseline (default 0.10) or the
+fixed ceiling (default 0.0) for the active path. ABI 10 adaptive CRUISE can
+temporarily raise a lower positive baseline to 0.45 (section 6.3). The daemon
+keeps the other path's value for the next switch.
 When the flag is omitted, `ssctl` sends 0.10 with `use_fixed_loss_default: true`
 for compatibility with older daemons. The current daemon substitutes 0.0
 only when fixed pacing is active at apply time. An explicit value,
@@ -135,7 +136,8 @@ section 6.9). On by default.
 
 | Command | Purpose |
 |---|---|
-| `ssctl set-redundancy [--first-kib <1-1024>] [--delay-ms <0-100>] [--disable]` | Overwrites `[redundancy]` as a whole: parameters not given take the built-in defaults (`64`/`10`), not "unchanged"; `--disable` turns it off. Takes effect immediately when skyline_cc is enabled, otherwise at the next `ssctl enable` |
+| `ssctl enable-retransmits` | Applies and saves the [full profile](usage.md#persistent-retransmission-copies) in the daemon's configuration file. Requires acceleration, a working TC hook and managed fq queues. Sets `redundancy.enabled` and `redundancy.retransmits` to true, `first_kib` to 64, `delay_ms` to 10, `rack_tuning.tcp_recovery` to 3 and `guard.flow_limit` to 200. The daemon checks the live values and rolls back on publication failure. Any rollback failure is reported. |
+| `ssctl set-redundancy [--first-kib <1-1024>] [--delay-ms <0-100>] [--retransmits] [--disable]` | Overwrites `[redundancy]` as a whole: parameters not given take the built-in defaults (`64`/`10`/retransmissions not copied), not "unchanged"; `--retransmits` copies every retransmission of a skyline_cc connection as well, and the reply says so when `net.ipv4.tcp_recovery` lacks bit 0x2, without which that gains little (section 6.9); `--disable` turns it off. Takes effect immediately when skyline_cc is enabled, otherwise at the next `ssctl enable` |
 | `ssctl reset-redundancy` | Restores the `[redundancy]` declared in the configuration file (on, with `64`/`10`, when the section is omitted entirely) |
 
 ### 2.7 Error reports
@@ -180,7 +182,7 @@ Request variants (one-to-one with the `ssctl` subcommands, see section 2): `vali
 `disable-module` / `status` / `flows` / `snapshot` (refused from 0.6.0 on: `ssctl snapshot` sends `status`) / `drain` /
 `set-mode` / `set-rack-rto` / `reset-rack-rto` / `set-module-config` /
 `reset-module-config` / `set-retransmit-dscp` / `reset-retransmit-dscp` /
-`set-redundancy` / `reset-redundancy`. There is also a `shutdown` that `ssctl` does not send: when the daemon receives
+`enable-retransmits` / `set-redundancy` / `reset-redundancy`. There is also a `shutdown` that `ssctl` does not send: when the daemon receives
 SIGTERM/SIGINT it sends it to itself over its own socket to leave the accept loop; any client that can open this socket
 can make the daemon exit by sending it (the same as SIGTERM: unregister the struct_ops, write no sysctl), so the
 socket's file permissions are the entire access control.
@@ -244,8 +246,8 @@ operations. The default readable report is one view of it, not all of it -- for 
 | `rack_rto` | M1 tier-2: `config` is the configuration `skyline_policy` is using right now, always off after the daemon starts until `set-rack-rto`/`reset-rack-rto`; `declared` is the `[rack_rto]` in the configuration file, i.e. the value `reset-rack-rto` would send; `stats` are the runtime counters (see the `rack_rto.stats` table below). 0.5.0 and earlier have no `declared` (it decodes as `null`), and `config` reports the file's value even when the BPF side is off |
 | `retransmit_dscp` | DSCP marking: `config` is the configuration the TC program is using right now, always off after the daemon starts until `set-retransmit-dscp`/`reset-retransmit-dscp`; `declared` is the `[retransmit_dscp]` in the configuration file, i.e. the value `reset-retransmit-dscp` would send; `stats` are the runtime counters (see the `retransmit_dscp.stats` table below). 0.5.0 and earlier: as for `rack_rto` |
 | `redundancy` | First-flight redundancy: `config` (the `[redundancy]` in the daemon's memory), `active` (whether the TC program is duplicating right now: skyline_cc is enabled, `enabled = true` and the TC program is loaded, all three at once), `stats` (see the table below; `null` when the TC program is not loaded) |
-| `module_tuning` | The 17 live tuning values. `loss_inflation_max_ratio` is the ceiling selected for the active send path |
-| `adaptive_loss_inflation_max_ratio`, `fixed_loss_inflation_max_ratio` | Live loss ceilings for both modes, including the inactive mode. Older daemons omit these fields. |
+| `module_tuning` | The 17 live tuning values. `loss_inflation_max_ratio` gives the configured adaptive baseline or fixed ceiling for the active send path, excluding temporary trials |
+| `adaptive_loss_inflation_max_ratio`, `fixed_loss_inflation_max_ratio` | Live adaptive baseline and fixed ceiling, including the inactive mode. Older daemons omit these fields. |
 | `capabilities` | Kernel capability probe results; see "Capability probes" below |
 | `guard` | State and counters of the cc/qdisc guard; see the `guard` table below. Decodes as all defaults (not armed, counts at 0) when it comes from an old daemon without this field |
 | `uptime_s` | Seconds since the current `skyline-speederd` process started; 0 when it comes from an old daemon without this field |
@@ -314,6 +316,7 @@ named `rack_reo_wnd`. When the BTF file exists but fails to parse, both are `fal
 | Field | Meaning |
 |---|---|
 | `armed` | Whether the guard is currently active: `true` after a successful `enable`, `false` after a `drain`. Always `false` when the daemon starts -- even if a `skyline_cc` left behind by a previous instance that was killed is still registered, only an `enable` in this process can arm it |
+| `flow_limit` / `live.flow_limit` | Optional target and live packets per flow. A null target leaves limits unmanaged. The live value is null for mixed limits, missing or unreadable queues, or an older daemon. |
 | `interval_s` / `qdisc` | Echo of the `[guard]` configuration (section 6.8) |
 | `checks` | Number of periodic checks run while armed (the one `enable` runs itself is not counted) |
 | `cc_restored` | Number of times `tcp_congestion_control` was changed back to `skyline_cc` |
@@ -334,8 +337,9 @@ named `rack_reo_wnd`. When the BTF file exists but fails to parse, both are `fal
 | `packets` | Number of copies sent (a GSO super-packet counts as one) |
 | `bytes` | Sum of `skb->len` over those copies: the payload counts in full and a GSO super-packet's headers count only once, so it is slightly less than the extra bytes actually put on the wire |
 | `handshakes` | The number of SYN-ACKs and SYNs among `packets` |
-| `clone_failed` | Number of times `bpf_clone_redirect()` failed and no copy was sent; should always be 0 |
+| `clone_failed` | Number of times `bpf_clone_redirect()` failed and no copy was sent; should be 0, except with `retransmits` on in a heavy burst of loss, when the copies waiting out `delay_ms` exceed what `fq` holds for one flow (`flow_limit`, 100 packets by default) |
 | `abi_mismatch` | Number of times the configuration slot's ABI version did not match the BPF object and the whole section was skipped |
+| `retransmits` | The number of retransmissions past the first `first_kib` KiB among `packets`; 0 unless `[redundancy] retransmits` is on |
 
 ### 4.1 Per-flow data from `ssctl flows`
 
@@ -375,10 +379,10 @@ version number would force most changes to drag the other sections along:
 
 | Constant | Covers |
 |---|---|
-| `SKYLINE_ABI_VERSION` | The M2/M3/M4 coefficient structure (`KernelConfig`), the decision counters (`SkylineMetrics`) and the per-flow state (`skyline_flow_state`; version 9 grew its bandwidth filter from 10 slots to 20) |
+| `SKYLINE_ABI_VERSION` | The M2/M3/M4 coefficient structure (`KernelConfig`), the decision counters (`SkylineMetrics`) and the per-flow state (`skyline_flow_state`; version 9 grew its bandwidth filter from 10 slots to 20; version 10 added per-round receive-window stall latching, bounded hold counters, the loss-compensation trial state (the CRUISE per-round grant shares the STARTUP hold counter’s storage) and the application-limited raise while keeping `KernelConfig` and `SkylineMetrics` byte-identical) |
 | `SKYLINE_RTO_TUNING_ABI_VERSION` | The M1 tier-2 dynamic RTO structure (`KernelRtoTuning`) |
 | `SKYLINE_RETRANSMIT_DSCP_ABI_VERSION` | The DSCP marking structures (`KernelRetransmitDscpConfig`/`KernelRetransmitDscpStats`) |
-| `SKYLINE_REDUNDANCY_ABI_VERSION` | The first-flight redundancy structures (`KernelRedundancyConfig`/`RedundancyStats`) |
+| `SKYLINE_REDUNDANCY_ABI_VERSION` | The first-flight redundancy structures (`KernelRedundancyConfig`/`RedundancyStats`; version 2 added `retransmits` to both) |
 
 The sections do not all behave the same way on a version check:
 
@@ -397,8 +401,8 @@ The sections do not all behave the same way on a version check:
   match are skipped, and the counters are all 0.
   The first 32-bit word of `.rodata.abi` is the version. When `fixed_100_mbps` is configured, the loader
   also requires bit 7 in the second word, even if M2 or M4 is temporarily disabled.
-  Bit 6 identifies the old 120 Mbps implementation. Older ABI 9 objects
-  with only the version word remain usable in adaptive mode. Bit 31 of the
+  Bit 6 identifies the old 120 Mbps implementation. ABI 10 rejects all ABI 9 objects
+  in both modes, regardless of the feature word. Bit 31 of the
   second word advertises the current CRUISE safeguards. It is object
   metadata only and never enters the configuration's `feature_mask`.
 - DSCP marking (`SKYLINE_RETRANSMIT_DSCP_ABI_VERSION`): on a version mismatch the marking logic is skipped
@@ -433,8 +437,8 @@ different ways:
 - `[redundancy]`: when the daemon starts it is likewise read into memory, and the BPF side is initialised to off; after
   a successful `ssctl enable` it is sent from the in-memory values (section omitted entirely = on), and `ssctl drain`
   turns it off right at the start; `set-redundancy`/`reset-redundancy` change it online;
-- `[runtime]`, `[rack_tuning]`, `[guard]` and `fallback_cc`: there are no online commands; after changing them, restart
-  `skyline-speederd`.
+- `[runtime]`, `[rack_tuning]`, `[guard]` and `fallback_cc`: after manual changes, restart
+  `skyline-speederd`. The `enable-retransmits` request also sets and saves the two host settings listed in section 2.6.
 
 Apart from the one exception noted above, the values actually in effect at run time are the ones `ssctl status` /
 `ssctl flows` report.
@@ -501,10 +505,10 @@ pauses compensation for that round. See section 6 of `03-design.md`.
 | Field | Type | Description |
 |---|---|---|
 | `min_rtt_window_s` | u32 | Length of the minimum-RTT sliding window (seconds), range 1-4294 (from 0.5.2 on: `0` makes the base RTT always equal the current RTT, so the queue-delay guardrail never sees any queueing; the kernel side stores it in 32-bit microseconds) |
-| `bw_window_rtts` | u32 | Length of the bandwidth estimate window in measured rounds (about one RTT each during continuous transfers), range 1–20 from ABI 9 (1–10 before, when a round was about two RTT). The guardrail can protect the estimate while its own clamp explains lower delivery. Releasing the clamp removes that floor. If the effective base RTT rises during a clamp, the estimate and its floor are limited to the current flight and up to three recent measured rounds in this window. With an active slowdown, cwnd growth is also limited until a full window passes without a clamp or a one-round estimate increase above 5% (`docs/03-design.md` section 6) |
-| `startup_plateau_rtts` | u32 | Number of consecutive rounds needed to judge that bandwidth growth has hit a "plateau", which triggers the STARTUP→CRUISE switch; only rounds in which a sample entered the bandwidth filter count, and a round that is application-limited throughout does not (from 0.5.1 on). A guardrail trip adds half this number rounded up, in addition to the normal growth check. Consecutive trips, a fresh ECN CE mark or queueing above twice the threshold end STARTUP (`docs/03-design.md` section 6) |
-| `startup_growth_ratio` | f64 | Growth below this ratio counts as a plateau, range 0.0-1.0 |
-| `startup_gain` | f64 | The single gain in STARTUP, applied to both the cwnd target and the pacing rate, range 1.0-1000 |
+| `bw_window_rtts` | u32 | Length of the bandwidth estimate window in measured rounds (about one RTT each during continuous transfers), range 1–20 from ABI 9 (1–10 before, when a round was about two RTT). From ABI 10 on, unclamped trickle rounds latched as receive-window-limited can hold filter aging for up to this many consecutive rounds. The hold count resets after refill even without a measured sample, or on a new peak. The guardrail can protect the estimate while its own clamp explains lower delivery. Releasing the clamp removes that floor before judging the boundary ACK. If the effective base RTT rises during a clamp, the estimate and its floor are limited to the current flight and up to three recent measured rounds in this window. With an active slowdown, cwnd growth is also limited until a full window passes without a clamp or a one-round estimate increase above 5% (`docs/03-design.md` section 6) |
+| `startup_plateau_rtts` | u32 | Number of consecutive rounds needed to judge that bandwidth growth has hit a "plateau", which triggers the STARTUP→CRUISE switch; only rounds in which a sample entered the bandwidth filter count, and a round that is application-limited throughout does not (from 0.5.1 on), though from ABI 10 on growth of at least `startup_growth_ratio` from an application-limited sample resets the count. From ABI 10 on, with pacing on, unclamped rounds latched as receive-window-limited can defer low-growth plateau votes for up to `startup_plateau_rtts` rounds (reset on growth of at least `startup_growth_ratio`). A guardrail trip adds half this number rounded up, in addition to the normal growth check. Consecutive trips, a fresh ECN CE mark or queueing above twice the threshold end STARTUP (`docs/03-design.md` section 6) |
+| `startup_growth_ratio` | f64 | Growth below this ratio counts as a plateau, range 0.0–1.0. With a one-round window, a qualifying application-limited raise inside a measured round resets the STARTUP counts once even if it expires at the boundary. When rounded to zero permille, a flat estimate resets the STARTUP counts only in a measured round. Unmeasured rounds require an actual increase to reset them. |
+| `startup_gain` | f64 | The single gain in STARTUP, applied to both the cwnd target and the pacing rate, range 1.0-1000. From ABI 10 on, with M2 and M4 on, it also paces the window per smoothed RTT before the first bandwidth estimate while in STARTUP. CRUISE and the guardrail use their respective gains (`docs/03-design.md` section 6) |
 | `cruise_inflight_gain` | f64 | The cwnd-target gain in CRUISE, range 1.0-1000 -- deliberately looser than `cruise_pacing_gain`: cwnd only needs not to be the limiting factor, and the real rate limiter is pacing. After the base RTT rises under an active slowdown, the unclamped window gain is temporarily capped at 1.25 before loss compensation |
 | `cruise_pacing_gain` | f64 | The baseline pacing gain in CRUISE when M4 is on, range 1.0-1000. The default is 1.10 before loss compensation, the guardrail and the adaptive CRUISE allowance |
 | `guardrail_gain` | f64 | The baseline gain for cwnd and pacing when the queue-delay/ECN guardrail fires, range 0.0-1.0. Ordinary queueing can allow a smaller reduction in adaptive CRUISE. CE and severe queueing suppress that allowance. Both 0 and 1 cancel acceleration. A gain strictly between them also permits a temporary cwnd ceiling when queueing persists and delivery drops sharply. At up to twice the delay threshold the trial requires a drop across the whole filter and can cut cwnd by at most 12.5%. A recovery probe lifts only the extra ceiling and requires two measured rounds to confirm the delivery gain (`docs/03-design.md` section 6) |
@@ -520,7 +524,7 @@ small gain.
 | Field | Type | Description |
 |---|---|---|
 | `fixed_loss_inflation_max_ratio` | f64 | Fixed-mode loss ceiling, 0.0–0.5. Defaults to 0.0 (off) in both templates and when omitted. An explicit 0.10 allows up to 111.1 Mbps before hard caps. |
-| `loss_inflation_max_ratio` | f64 | Adaptive loss ceiling, 0.0–0.5. Templates and the CLI default to 0.10. Omitting the key from the file preserves the legacy value of zero. The cwnd/pacing targets are scaled up by `1/(1-measured loss rate)` to offset the underestimate of the "acknowledged rate" that loss causes, and this field caps that scale factor; `0.0` = no compensation, the factor is always 1.0. With M2 on in CRUISE, the excess above 1.0 is withdrawn in 16 steps. A measured round below 95% of either the previous or the updated estimate, or an estimate increase above 5%, restores the full factor. With `bw_window_rtts = 1`, any drop below the previous estimate also restores it (`docs/03-design.md` section 7) |
+| `loss_inflation_max_ratio` | f64 | Adaptive baseline loss ceiling, 0.0–0.5. Templates and the CLI default to 0.10. Omitting the key from the file preserves the legacy value of zero. The cwnd/pacing targets are scaled up by `1/(1-measured loss rate)` to offset the underestimate of the "acknowledged rate" that loss causes, and this field limits regular compensation; `0.0` = no compensation, the factor is always 1.0. ABI 10 allows trials with M2, M3 and M4 on, `bw_window_rtts > 3` and a rounded baseline strictly between 0 and 0.45. Three consecutive low measured CRUISE rounds (below 90% of their opening estimates without estimate growth) or a drop of more than 5% from the high since CRUISE entry, the last failed trial or clamp release can trigger a trial. It adds only the compensation above the untrimmed baseline up to 0.45, preserving regular withdrawal. Only an eligible measured boundary grants trial compensation for the next round. A later ACK can suppress it but cannot start it. Suspended rounds and loss at or below the baseline spend no trial budget. After six attempts, continued low delivery ends the trial even if loss has fallen below the baseline. After recovery a new trial gets six rounds. A guardrail trip ends the trial even without a measured round. With M2 on in CRUISE, the excess above 1.0 is withdrawn in 16 steps. A measured round below 95% of either the previous or the updated estimate, or an estimate increase above 5%, restores the full factor. With `bw_window_rtts = 1`, any drop below the previous estimate also restores it (`docs/03-design.md` section 7) |
 
 ### 6.4 `[rack_tuning]` (M1 tier-1, global sysctl defaults)
 
@@ -584,6 +588,7 @@ requires a daemon restart.
 
 | Field | Type | Description |
 |---|---|---|
+| `flow_limit` | u32 | Optional positive packet limit for existing managed fq roots and fq children of mq. Requires `qdisc = true` and `runtime.tc_interface`. Omit to leave existing limits unchanged. The guard checks the value on enable and on periodic passes. |
 | `interval_s` | u32 | Interval between periodic checks (seconds), default `5`, range `0`–`3600`. `0` = no periodic checks (no background thread); `ssctl enable` still runs one full check. The retry backoff after a failed replacement starts from max(`interval_s`, 30 seconds) (section 9) |
 | `qdisc` | bool | Default `true`: besides the congestion control, also keeps `net.core.default_qdisc = fq` and the root qdisc of the managed NIC (`runtime.tc_interface`, or the physical NIC under it) in place. `false` = touch no qdisc; the guard keeps only the congestion control (and `tcp_wmem_max`) |
 | `tcp_wmem_max` | u32 | From 0.6.0 on. The least maximum, in bytes, of the TCP send buffer (the third field of `net.ipv4.tcp_wmem`) while `skyline_cc` is enabled: `enable` raises it to this when it is lower, the guard keeps it there, and `drain` puts back what was there unless something else changed it since. Never lowered; the minimum and default fields are left alone. Default `67108864` (64 MiB), also when the key is missing -- so an installed configuration from before 0.6.0 gets it on upgrade; `0` = do not touch the sysctl (`config/speeder-guest.toml` sets `0`: the experiment harness sets `tcp_wmem` per case). Otherwise `4194304`–`1073741824`. Why: the kernel's 4 MiB default holds a sender to 4 MiB in flight plus what waits behind a loss, which stalls it on the long, lossy paths of a VPN server well before the link is full; autotuning still sizes each socket, and `net.ipv4.tcp_mem` still bounds the total. The receiving side's `tcp_rmem` is the clients' to raise |
@@ -602,6 +607,7 @@ an upgrade as well. The experiment matrix
 | `enabled` | bool | Default `true`. Takes effect only while skyline_cc is enabled; duplicates only the data segments and SYNs of skyline_cc connections, plus the SYN-ACKs this host sends |
 | `first_kib` | u32 | Default `64`, range `1`–`1024` (not validated when `enabled = false`). Data segments whose start falls within this many KiB from the start of the connection's send stream are duplicated, and retransmissions within that range are duplicated too |
 | `delay_ms` | u32 | Default `10`, range `0`–`100`. The copy is sent this much later than the original, held back by `fq` according to its EDT timestamp; `0` = right after the original. When the root qdisc is not `fq`, the copy goes out immediately |
+| `retransmits` | bool | Default `false`. Also duplicates every retransmission of a skyline_cc connection past `first_kib`; new data there is never duplicated. Needs bit 0x2 in `net.ipv4.tcp_recovery` (`tcp_recovery = 3` in `[rack_tuning]`, section 6.4, a global sysctl) to gain anything much: only `enable-retransmits` also sets that sysctl online, and `set-redundancy` and `ssctl flows` say when the bit is missing. Rationale in `docs/03-design.md` section 9 |
 
 ## 7. Feature mask bit table
 
@@ -681,6 +687,10 @@ the NIC; the root qdisc has to be replaced.
   "Managed NICs" below) = `fq` (on a multi-queue NIC, an `mq` whose child queues are all `fq`) -- only when
   `[guard] qdisc = true`. `infra/boot-enable.sh` used to write `default_qdisc=fq` once at boot;
   it no longer does;
+- the per-flow packet limit on managed fq queues, only when `[guard] flow_limit` is set.
+  The daemon applies this limit on enable and rechecks it while armed. Drain stops checking
+  without resetting the limits. The global `tcp_recovery` setting is applied on daemon start
+  and by `ssctl enable-retransmits`, outside the periodic checks.
 - the maximum of `net.ipv4.tcp_wmem`, at least `[guard] tcp_wmem_max` (from 0.6.0 on; not with `tcp_wmem_max = 0`):
   only raised, never lowered. `drain` puts back what the first raise replaced, under the same lock and right after
   `fallback_cc`, unless the sysctl no longer reads what the daemon wrote. What it replaced is also kept in

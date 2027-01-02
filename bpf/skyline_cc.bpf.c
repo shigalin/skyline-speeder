@@ -46,6 +46,11 @@
 /* Rounds over which CRUISE withdraws loss compensation that buys no
  * delivery -- see skyline_trim_inflation(). */
 #define SKYLINE_INFLATION_STEPS 16U
+/* The loss a trial in CRUISE may compensate for beyond the configured ceiling
+ * (45% -> 1.818x, which times the default 1.10 pacing gain is 2.0x), and the
+ * low rounds such a trial may last -- see skyline_trial_loss_boost(). */
+#define SKYLINE_CRUISE_LOSS_MAX_PERMILLE 450U
+#define SKYLINE_BOOST_TRIAL_ROUNDS 6U
 #define min_t(type, left, right) ((type)(left) < (type)(right) ? (type)(left) : (type)(right))
 #define max_t(type, left, right) ((type)(left) > (type)(right) ? (type)(left) : (type)(right))
 
@@ -352,6 +357,14 @@ static __always_inline __u64 skyline_rate_sample_bps(struct tcp_sock *tp,
     return bytes * 8ULL * USEC_PER_SEC / interval;
 }
 
+static __always_inline void skyline_reset_loss_boost(struct skyline_flow_state *flow)
+{
+    flow->boost_withdrawn = SKYLINE_INFLATION_STEPS;
+    flow->boost_low_rounds = 0;
+    flow->boost_low_streak = 0;
+    flow->boost_ref_bps = flow->bw_bps;
+}
+
 /* Starts the flow's model over on the configuration skyline_adopt_config()
  * just put in flow->config.
  */
@@ -404,6 +417,13 @@ static __always_inline void skyline_reset_generation(struct skyline_flow_state *
     flow->last_lost = tp->lost;
     flow->last_loss_rate_delivered = tp->delivered;
     flow->queue_clamped = 0;
+    flow->round_rwnd_limited = 0;
+    flow->startup_hold_rounds = 0;
+    flow->cruise_rwnd_holds = 0;
+    flow->last_round_delivered = tp->delivered;
+    skyline_reset_loss_boost(flow);
+    flow->app_bw_bps = 0;
+    flow->app_bw_rounds = 0;
 }
 
 static __always_inline void skyline_transition(struct sock *sk,
@@ -470,6 +490,46 @@ static __always_inline __u64 skyline_queue_delay_us(struct tcp_sock *tp,
     return srtt > base ? srtt - base : 0;
 }
 
+/* Only measured rounds can corroborate an app-limited raise. */
+static __always_inline __u64 skyline_recent_peak(const struct skyline_flow_state *flow)
+{
+    return max_t(__u64, flow->bw_samples[0], flow->bw_samples[1]);
+}
+
+/* Whether an unclamped adaptive CRUISE flow has a short queue and recent
+ * delivery of at least 60% of bw_bps. Loss compensation above the configured
+ * ceiling needs this on every ACK. It does not rule out a policer: once the
+ * burst has left the filter, a policed flow delivers all of its estimate
+ * without a queue. skyline_trial_loss_boost() tells the two apart.
+ */
+static __always_inline bool skyline_cruise_short_queue_supported(struct tcp_sock *tp,
+                                                                 struct skyline_flow_state *flow,
+                                                                 const struct skyline_config *config)
+{
+    __u64 base = skyline_base_rtt_us(flow);
+    __u64 delay = skyline_queue_delay_us(tp, flow);
+    __u64 threshold = skyline_max_queue_delay_us(flow, config);
+    __u64 peak = skyline_recent_peak(flow);
+
+    if (!peak)
+        peak = flow->round_rate_bps;
+    return tp->inet_conn.icsk_ca_state != TCP_CA_Loss && !skyline_fixed_mode(config) &&
+           (config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) &&
+           (config->feature_mask & SKYLINE_FEATURE_PACING) &&
+           flow->mode == SKYLINE_MODE_CRUISE && base && flow->bw_bps &&
+           threshold && !flow->queue_clamped && !flow->ce_round &&
+           tp->delivered_ce == flow->last_delivered_ce &&
+           !flow->rebase_rounds && delay <= threshold / 2 &&
+           peak >= flow->bw_bps * 3ULL / 5ULL;
+}
+
+/* Use the same rounding when spending a trial round and applying its gain. */
+static __always_inline __u32 skyline_loss_permille(const struct skyline_flow_state *flow,
+                                                  __u32 ceiling)
+{
+    return min_t(__u32, (flow->loss_rate_ppm + 500U) / 1000U, ceiling);
+}
+
 /* M3's role: compensate every BDP-derived cwnd target and the pacing rate
  * for bw_bps's systematic under-provisioning at this flow's own measured
  * loss rate p.
@@ -481,27 +541,45 @@ static __always_inline __u64 skyline_queue_delay_us(struct tcp_sock *tp,
  * default) -- a strict identity everywhere this isn't explicitly opted into.
  *
  * In CRUISE only the part that buys delivery is kept: flow->plateau_rounds
- * withdraws the rest, see skyline_trim_inflation().
+ * withdraws the rest, see skyline_trim_inflation(). allow_cruise_boost lets
+ * the part skyline_trial_loss_boost() has not withdrawn cover loss above the
+ * configured ceiling, which would otherwise ratchet bw_bps down every window.
  */
-static __always_inline __u32 skyline_loss_inflation_permille(struct skyline_flow_state *flow,
-                                                          const struct skyline_config *config)
+static __always_inline __u32 skyline_loss_inflation_permille(struct tcp_sock *tp,
+                                                          struct skyline_flow_state *flow,
+                                                          const struct skyline_config *config,
+                                                          bool allow_cruise_boost)
 {
     __u32 inflation;
+    __u32 full;
     __u32 p;
 
     if (!(config->feature_mask & SKYLINE_FEATURE_LOSS_CLASSIFIER))
         return 1000U;
     if (!config->loss_inflation_max_permille)
         return 1000U;
-    p = (flow->loss_rate_ppm + 500U) / 1000U;
-    p = min_t(__u32, p, config->loss_inflation_max_permille);
-    p = min_t(__u32, p, SKYLINE_LOSS_INFLATION_MAX_PERMILLE);
-    inflation = 1000U * 1000U / (1000U - p);
+    p = skyline_loss_permille(flow, min_t(__u32, config->loss_inflation_max_permille,
+                                          SKYLINE_LOSS_INFLATION_MAX_PERMILLE));
+    full = 1000U * 1000U / (1000U - p);
+    inflation = full;
     if ((config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) &&
         flow->mode == SKYLINE_MODE_CRUISE) {
         __u32 trimmed = min_t(__u32, flow->plateau_rounds, SKYLINE_INFLATION_STEPS);
 
         inflation -= (inflation - 1000U) * trimmed / SKYLINE_INFLATION_STEPS;
+    }
+    if (allow_cruise_boost && flow->mode == SKYLINE_MODE_CRUISE &&
+        flow->boost_round_allowed && flow->boost_withdrawn < SKYLINE_INFLATION_STEPS &&
+        skyline_cruise_short_queue_supported(tp, flow, config)) {
+        __u32 boosted;
+
+        /* Never restore what the ordinary CRUISE withdrawal removed. */
+        p = skyline_loss_permille(flow, SKYLINE_CRUISE_LOSS_MAX_PERMILLE);
+        boosted = 1000U * 1000U / (1000U - p);
+        if (boosted > full)
+            inflation += (boosted - full) *
+                         (SKYLINE_INFLATION_STEPS - flow->boost_withdrawn) /
+                         SKYLINE_INFLATION_STEPS;
     }
     return inflation;
 }
@@ -532,6 +610,77 @@ static __always_inline void skyline_trim_inflation(struct skyline_flow_state *fl
         flow->plateau_rounds = 0;
     else if (flow->plateau_rounds < SKYLINE_INFLATION_STEPS)
         flow->plateau_rounds++;
+}
+
+/* Decides, once per measured round in CRUISE, how much compensation above the
+ * configured ceiling a flow gets. A loss rate does not say whether the path
+ * drops packets at random or a policer drops what exceeds its rate, and at a
+ * policer the compensation causes the loss it is computed from, up to its
+ * ceiling. Only the answer to sending more tells them apart, so it starts
+ * withdrawn and is tried. Three rounds in a row below 90% of the estimate
+ * start a trial: the loss is more than the ordinary gain covers, and bw_bps
+ * would follow the delivery down. One round is not enough, since a policer's
+ * rate varies too. Loss only a little above what the gain covers never gets
+ * that far below: every window ends a few percent under the one before. So an
+ * estimate that has lost more than 5% since boost_ref_bps was set starts a trial as
+ * well. Comparing single rounds with 95% instead would take a policer's
+ * ordinary variation for loss; the estimate is a maximum and hides it.
+ * On random loss delivery returns within a round trip or two, and the boost
+ * is then withdrawn in steps until delivery falls again. If delivery stays
+ * low for SKYLINE_BOOST_TRIAL_ROUNDS, sending more bought nothing: the boost
+ * stays off until neither trigger holds on an eligible measured round.
+ * A queue ends a trial at once. With bw_window_rtts of 3 or less the estimate
+ * is as noisy as the three rounds it is compared with, so there is no trial.
+ */
+static __always_inline bool skyline_trial_loss_boost(struct tcp_sock *tp,
+                                                    struct skyline_flow_state *flow)
+{
+    const struct skyline_config *config = &flow->config;
+
+    if (config->bw_window_rtts <= 3U || !config->loss_inflation_max_permille ||
+        config->loss_inflation_max_permille >= SKYLINE_CRUISE_LOSS_MAX_PERMILLE ||
+        !(config->feature_mask & SKYLINE_FEATURE_LOSS_CLASSIFIER))
+        return false;
+    /* Compare each completed CRUISE round with its own opening estimate.
+     * A faster boundary ACK belongs to the next round and cannot turn
+     * three good rounds into three misses. */
+    if (flow->bw_samples[0] * 10ULL < flow->prior_round_bw_bps * 9ULL &&
+        flow->bw_bps <= flow->prior_round_bw_bps)
+        flow->boost_low_streak = min_t(__u32, flow->boost_low_streak + 1U, 3U);
+    else
+        flow->boost_low_streak = 0;
+
+    /* Count delivery evidence while suspended, but never spend a trial
+     * round or withdraw compensation that this ACK could not apply. */
+    if (!skyline_cruise_short_queue_supported(tp, flow, config))
+        return false;
+    if (flow->boost_low_streak >= 3U ||
+        flow->bw_bps * 20ULL < flow->boost_ref_bps * 19ULL) {
+        /* The sixth attempt is still active until its first failure.
+         * Rebase once, even if loss just dipped below the baseline.
+         * Later low rounds must not move the recovery threshold down. */
+        if (flow->boost_low_rounds >= SKYLINE_BOOST_TRIAL_ROUNDS) {
+            if (flow->boost_withdrawn < SKYLINE_INFLATION_STEPS) {
+                flow->boost_withdrawn = SKYLINE_INFLATION_STEPS;
+                flow->boost_ref_bps = flow->bw_bps;
+            }
+            return false;
+        }
+        /* No loss above the baseline means no extra compensation to try. */
+        if (skyline_loss_permille(flow, SKYLINE_CRUISE_LOSS_MAX_PERMILLE) <=
+            config->loss_inflation_max_permille)
+            return false;
+        flow->boost_withdrawn = 0;
+        flow->boost_low_rounds++;
+    } else {
+        /* Keep what is left of the boost while the estimate still grows. */
+        if (flow->bw_bps * 20ULL <= flow->prior_round_bw_bps * 21ULL)
+            flow->boost_withdrawn = min_t(__u32, flow->boost_withdrawn + 2U,
+                                          SKYLINE_INFLATION_STEPS);
+        /* Recovery ends this trial. A later drop gets its own budget. */
+        flow->boost_low_rounds = 0;
+    }
+    return flow->boost_withdrawn < SKYLINE_INFLATION_STEPS;
 }
 
 static __always_inline __u32 skyline_guardrail_gain(const struct skyline_config *config)
@@ -638,7 +787,7 @@ static __always_inline __u32 skyline_queue_clamp(struct tcp_sock *tp,
      * to a one-eighth cut in case the longer RTT is intrinsic to the path.
      */
     if (!severe) {
-        high = max_t(__u64, measured_peak, flow->round_rate_bps);
+        high = measured_peak;
         if (high * 2 >= flow->prior_round_bw_bps)
             return SKYLINE_CLAMP_NORMAL;
     }
@@ -700,11 +849,23 @@ static __always_inline bool skyline_clamp_limited(struct tcp_sock *tp,
  * Retire the protection on that ACK, before the larger RTT enters BDP.
  * Keep the current flight and recent measurements, including for a rebase
  * between round boundaries. Older slots must not bring the peak back.
+ *
+ * Deliberately a global function, neither static nor inlined: the verifier
+ * then checks it once on its own. Inlined, every outcome of its loops is
+ * followed through the rest of skyline_cong_control(), which ran past the
+ * limit of one million instructions on 6.12 (about 280,000 this way). Its
+ * argument may be NULL as far as that separate check knows.
  */
-static __always_inline void skyline_rebase_bandwidth(struct skyline_flow_state *flow)
+__noinline int skyline_rebase_bandwidth(struct skyline_flow_state *flow)
 {
-    __u64 peak = flow->round_rate_bps;
+    __u64 peak;
 
+    if (!flow)
+        return 0;
+    peak = flow->round_rate_bps;
+    if (flow->app_bw_rounds >= min_t(__u32, flow->config.bw_window_rtts, SKYLINE_BW_RECENT_ROUNDS))
+        flow->app_bw_bps = 0;
+    peak = max_t(__u64, peak, flow->app_bw_bps);
 #pragma unroll
     for (int i = 0; i < SKYLINE_BW_RECENT_ROUNDS; i++) {
         if ((__u32)i < flow->config.bw_window_rtts && flow->bw_samples[i] > peak)
@@ -715,6 +876,7 @@ static __always_inline void skyline_rebase_bandwidth(struct skyline_flow_state *
         flow->bw_samples[i] = 0;
     flow->bw_bps = min_t(__u64, flow->bw_bps, peak);
     flow->prior_round_bw_bps = min_t(__u64, flow->prior_round_bw_bps, peak);
+    return 0;
 }
 
 /* Drops a peak the path no longer delivers, instead of waiting for it to
@@ -722,35 +884,48 @@ static __always_inline void skyline_rebase_bandwidth(struct skyline_flow_state *
  * tripped. While a queue stands the bottleneck is busy, so the delivery rate
  * is what it carries now; the clamp alone does not help there, because it
  * paces at guardrail_gain times the old peak. skyline_clamp_limited() first
- * rules out a round limited by our own window or pacing. The new estimate
+ * rules out a round limited by our own window or pacing. rwnd_limited leaves
+ * out a round the receive window held back: behind a head-of-line hole only a
+ * trickle gets through while the SACKs raise srtt for a round trip, and taking
+ * that for the path's rate cut 368 Mbit/s to 9.8 on a lossy path. A peak kept
+ * that way still ages out of the filter. The new estimate
  * keeps a quarter of headroom: with none, the clamp drained the queue and
  * then left the link partly idle. Needs SKYLINE_BW_RECENT_ROUNDS measured
  * rounds, so one bad round changes nothing. Loss without a queue never gets
  * here: on its own it carries no congestion information.
+ *
+ * A global function for the reason skyline_rebase_bandwidth() is one.
+ * rwnd_limited is an argument, not a condition at the call: as one it kept two
+ * sets of states apart through the rest of skyline_cong_control(), 640,000
+ * instructions instead of 430,000 on 6.12.
  */
-static __always_inline void skyline_drop_stale_peak(struct skyline_flow_state *flow,
-                                                const struct skyline_config *config)
+__noinline int skyline_drop_stale_peak(struct skyline_flow_state *flow, __u32 rwnd_limited)
 {
-    __u32 gain = skyline_guardrail_gain(config);
-    __u64 recent = flow->round_rate_bps;
-    __u64 ceiling;
+    __u64 recent, ceiling;
+    __u32 gain;
 
-    if (!flow->bw_samples[SKYLINE_BW_RECENT_ROUNDS - 1])
-        return;
+    if (!flow || rwnd_limited || !flow->bw_samples[SKYLINE_BW_RECENT_ROUNDS - 1])
+        return 0;
+    gain = skyline_guardrail_gain(&flow->config);
+    recent = flow->round_rate_bps;
 #pragma unroll
     for (int offset = 0; offset < SKYLINE_BW_RECENT_ROUNDS; offset++) {
         if (flow->bw_samples[offset] > recent)
             recent = flow->bw_samples[offset];
     }
+    if (flow->app_bw_rounds < SKYLINE_BW_RECENT_ROUNDS)
+        recent = max_t(__u64, recent, flow->app_bw_bps);
     if (recent * 4000ULL >= flow->bw_bps * 3ULL * gain)
-        return;
+        return 0;
     ceiling = recent * 5ULL / 4ULL;
 #pragma unroll
     for (int offset = SKYLINE_BW_RECENT_ROUNDS; offset < SKYLINE_BW_SAMPLES; offset++) {
         if (flow->bw_samples[offset] > ceiling)
             flow->bw_samples[offset] = ceiling;
     }
+    flow->app_bw_bps = min_t(__u64, flow->app_bw_bps, ceiling);
     flow->bw_bps = ceiling;
+    return 0;
 }
 
 /* Whether a delivery-rate sample that is not app-limited says anything about
@@ -765,9 +940,10 @@ static __always_inline void skyline_drop_stale_peak(struct skyline_flow_state *f
  * two -- and each round measures only what that pace let through, so the
  * estimate never climbs back on its own (seen on a lossy field path: a
  * 35 KB response took 20.8 s, a 256 KB one 13.3 s). Leaving the sample out
- * keeps the filter either empty -- M2 slow-starts and M4 leaves pacing
- * alone -- or holding the last real estimate. ACK-clocked samples taken in
- * Recovery or Loss are kept: they cover about one RTT like any other.
+ * keeps the filter either empty -- M2 slow-starts and M4 paces at that
+ * window, see skyline_cold_pacing() -- or holding the last real estimate.
+ * ACK-clocked samples taken in Recovery or Loss are kept: they cover about
+ * one RTT like any other.
  */
 static __always_inline bool skyline_sample_measures_path(struct tcp_sock *tp,
                                                      const struct rate_sample *sample)
@@ -812,6 +988,50 @@ static __always_inline bool skyline_sample_measures_path(struct tcp_sock *tp,
  * with data still waiting in the socket is never marked, so a transfer that
  * keeps its socket full is measured exactly as before.
  */
+static __always_inline __u32 skyline_min_cwnd(const struct skyline_config *config);
+static __always_inline __u32 skyline_bdp_packets(struct tcp_sock *tp,
+                                                 struct skyline_flow_state *flow,
+                                                 const struct skyline_config *config,
+                                                 __u32 gain_permille, __u32 inflation);
+
+/* Whether this ACK sees unsent socket data held back by the peer's advertised
+ * receive window while cwnd still has room -- a shrunk/zero window, less than
+ * one MSS of window space left, or a head-of-line hole with at least three
+ * quarters of snd_wnd in use and at least half of unacked data or snd_wnd
+ * already SACKed. Latched across the round because tcp_clean_rtx_queue()
+ * clears sacked_out and advances snd_una before cong_control runs on the
+ * cumulative ACK that closes a hole.
+ */
+static __always_inline bool skyline_rwnd_stalled_ack(struct tcp_sock *tp,
+                                                     const struct skyline_config *config)
+{
+    __u32 mss = tp->mss_cache;
+    __s64 in_flight;
+    __u32 una_span;
+
+    if (skyline_fixed_mode(config) ||
+        !(config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) ||
+        !(config->feature_mask & SKYLINE_FEATURE_PACING) || !mss)
+        return false;
+    if (tp->write_seq - tp->snd_nxt < mss)
+        return false;
+    in_flight = (__s64)tp->packets_out - (__s64)tp->sacked_out -
+                (__s64)tp->lost_out + (__s64)tp->retrans_out;
+    if (in_flight < 0)
+        in_flight = 0;
+    if ((__u64)in_flight >= tp->snd_cwnd)
+        return false;
+    if (tp->snd_wnd < (__u64)skyline_min_cwnd(config) * mss)
+        return true;
+    una_span = tp->snd_nxt - tp->snd_una;
+    if ((__u64)una_span + mss > tp->snd_wnd)
+        return true;
+    return tp->sacked_out > 0 &&
+           (__u64)una_span * 4ULL >= (__u64)tp->snd_wnd * 3ULL &&
+           ((__u64)tp->sacked_out * 2ULL >= tp->packets_out ||
+            (__u64)tp->sacked_out * mss * 2ULL >= tp->snd_wnd);
+}
+
 static __always_inline void skyline_mark_app_limited(struct sock *sk, struct tcp_sock *tp)
 {
     __s32 queued = BPF_CORE_READ(sk, sk_wmem_alloc.refs.counter) - 1;
@@ -839,15 +1059,37 @@ static __always_inline bool skyline_update_model(struct sock *sk,
 {
     __u64 now_us = bpf_ktime_get_ns() / 1000ULL;
     __u64 prior_base = skyline_base_rtt_us(flow);
-    __u64 measured_peak = 0;
+    __u64 queue_delay = 0;
+    __u64 max_queue_delay = 0;
+    __u64 expiring_app_raise = 0;
     __u32 window = min_t(__u32, config->bw_window_rtts, SKYLINE_BW_SAMPLES);
+    bool stalled_now = skyline_rwnd_stalled_ack(tp, config);
     bool new_round = skyline_new_round(tp, flow, sample);
-    __u32 delivered_delta = new_round ? tp->delivered - flow->last_loss_rate_delivered : 0;
+    __u32 delivered_delta = new_round ? tp->delivered - flow->last_round_delivered : 0;
+    bool was_rwnd_limited = false;
+    bool rwnd_censored = false;
+    bool queued = false;
+    bool fresh_ce = false;
     /* Whether the round that just ended took a sample into the filter --
      * see the STARTUP plateau check below. */
     bool measured_round = false;
     bool clamp_limited = false;
     bool peak_expiring = false;
+
+    if (stalled_now)
+        flow->round_rwnd_limited = 2U;
+    if (new_round) {
+        was_rwnd_limited = flow->round_rwnd_limited != 0;
+        /* Carry the latch through at most one pipe-refill round after a
+         * hole closes, because packets already in flight before tcp_write_xmit()
+         * refills snd_nxt were still paced by the stalled window.
+         */
+        flow->round_rwnd_limited =
+            stalled_now ? 2U : (flow->round_rwnd_limited > 1U ? 1U : 0U);
+        flow->last_round_delivered = tp->delivered;
+        if (flow->app_bw_rounds < SKYLINE_BW_SAMPLES)
+            flow->app_bw_rounds++;
+    }
 
     if (sample->rtt_us > 0 &&
         (!flow->min_rtt_us || (__u64)sample->rtt_us < flow->min_rtt_us ||
@@ -877,33 +1119,89 @@ static __always_inline bool skyline_update_model(struct sock *sk,
         }
     }
 
-    if (new_round && flow->round_rate_bps) {
-        clamp_limited = skyline_clamp_limited(tp, flow, config, delivered_delta);
-        /* Only test moderate queueing as the last sample supporting at
-         * least half the estimate ages out. A longer path alone can
-         * otherwise trigger the same trial again after every recovery.
-         */
-        if (clamp_limited && window)
-            peak_expiring = flow->bw_samples[window - 1] * 2 >= flow->prior_round_bw_bps;
-#pragma unroll
-        for (int offset = SKYLINE_BW_SAMPLES - 1; offset > 0; offset--)
-            flow->bw_samples[offset] = flow->bw_samples[offset - 1];
-        flow->bw_samples[0] = flow->round_rate_bps;
-        flow->round_rate_bps = 0;
-        measured_round = true;
+    /* Use the same queue and CE decision for window stalls, release of
+     * the protected estimate and the guardrail state below. */
+    if (new_round && (config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND)) {
+        queue_delay = skyline_queue_delay_us(tp, flow);
+        max_queue_delay = skyline_max_queue_delay_us(flow, config);
+        queued = max_queue_delay && queue_delay > max_queue_delay;
+        fresh_ce = tp->delivered_ce != flow->last_delivered_ce;
+        rwnd_censored = was_rwnd_limited && !flow->queue_clamped && !queued && !fresh_ce;
     }
-    /* Keep the measured peak separate from the protected floor. Even an
-     * unmeasured round can end the clamp, without advancing the filter.
-     */
-    if (new_round && (measured_round || flow->queue_clamped)) {
+
+    if (new_round && flow->round_rate_bps) {
+        __u32 flight_ref = flow->min_rtt_us
+                               ? skyline_bdp_packets(tp, flow, config, 1000U, 1000U)
+                               : skyline_min_cwnd(config);
+        bool hold_trickle = rwnd_censored && window &&
+                            flow->round_rate_bps < flow->bw_bps &&
+                            (__u64)delivered_delta * 2ULL < (__u64)flight_ref &&
+                            flow->cruise_rwnd_holds < window &&
+                            (flow->mode != SKYLINE_MODE_STARTUP ||
+                             flow->startup_hold_rounds < config->startup_plateau_rtts);
+
+        if (hold_trickle) {
+            /* A head-of-line hole or zero window let only a trickle of
+             * retransmits through. Keep the peak window from aging out,
+             * up to one bounded budget of stalled rounds.
+             */
+            flow->cruise_rwnd_holds++;
+            if (flow->mode == SKYLINE_MODE_STARTUP && flow->bw_bps)
+                flow->startup_hold_rounds++;
+            flow->round_rate_bps = 0;
+        } else {
+            if (!rwnd_censored || flow->round_rate_bps >= flow->bw_bps)
+                flow->cruise_rwnd_holds = 0;
+            clamp_limited = skyline_clamp_limited(tp, flow, config, delivered_delta);
+            /* Only test moderate queueing as the last sample supporting at
+             * least half the estimate ages out. A longer path alone can
+             * otherwise trigger the same trial again after every recovery.
+             */
+            if (clamp_limited && window)
+                peak_expiring = flow->bw_samples[window - 1] * 2 >= flow->prior_round_bw_bps;
+#pragma unroll
+            for (int offset = SKYLINE_BW_SAMPLES - 1; offset > 0; offset--)
+                flow->bw_samples[offset] = flow->bw_samples[offset - 1];
+            flow->bw_samples[0] = flow->round_rate_bps;
+            flow->round_rate_bps = 0;
+            measured_round = true;
+        }
+    }
+    /* Finish the refill round on the old budget. An idle writer may
+     * leave no measured peak at all while the receive window reopens. */
+    if (new_round && !flow->round_rwnd_limited)
+        flow->cruise_rwnd_holds = 0;
+
+    /* Remove our own floor before judging the boundary ACK. Even without
+     * a measured round, a valid app-limited sample can beat the remaining
+     * filter peak while falling below the old floor. */
+    if (new_round && (measured_round || (flow->queue_clamped && !queued && !fresh_ce))) {
+        __u64 measured_peak;
+
+        /* A raise by an app-limited sample counts for as long as a peak in
+         * the filter, but in rounds of any kind. It goes with the first
+         * measured round after that: until then nothing speaks against it.
+         */
+        if (measured_round && flow->app_bw_rounds >= window) {
+            /* With a one-round window, a raise inside the completed round
+             * expires before STARTUP votes. Keep it for that vote only.
+             * A peak already present at round entry has had its vote. */
+            if (flow->app_bw_rounds == 1 && flow->app_bw_bps > flow->prior_round_bw_bps)
+                expiring_app_raise = flow->app_bw_bps;
+            /* An app-limited raise can be the last peak supporting the
+             * protected estimate, just like the oldest measured slot. */
+            if (clamp_limited && flow->app_bw_bps * 2 >= flow->prior_round_bw_bps)
+                peak_expiring = true;
+            flow->app_bw_bps = 0;
+        }
+        measured_peak = flow->app_bw_bps;
 #pragma unroll
         for (int offset = 0; offset < SKYLINE_BW_SAMPLES; offset++) {
             if ((__u32)offset < window &&
                 flow->bw_samples[offset] > measured_peak)
                 measured_peak = flow->bw_samples[offset];
         }
-        if (measured_round)
-            flow->bw_bps = measured_peak;
+        flow->bw_bps = measured_peak;
     }
     /* An empty filter is not seeded from a retransmission. Its sample counts
      * what was delivered between the resend and its ACK, and for the first
@@ -918,16 +1216,28 @@ static __always_inline bool skyline_update_model(struct sock *sk,
      * a stretch of sustained loss they are what keeps it current.
      */
     /* Keep RTT, queue, CE and loss accounting in fixed mode, but
-     * never feed the delivery-rate filter or use it for sending. */
-    if (!skyline_fixed_mode(config) && !sample->is_app_limited &&
-        skyline_sample_measures_path(tp, sample) &&
+     * never feed the delivery-rate filter or use it for sending.
+     * An app-limited sample (a proxy that writes in chunks drains its queue
+     * in between) can be too low but seldom too high. Once there is an
+     * estimate, one above it raises it, as in the kernel's BBR
+     * (bbr_update_bw(), net/ipv4/tcp_bbr.c). The raise is kept apart from
+     * the filter, whose slots stand for measured rounds only. */
+    if (!skyline_fixed_mode(config) && skyline_sample_measures_path(tp, sample) &&
         (flow->bw_bps || !sample->is_retrans)) {
         __u64 rate_bps = skyline_rate_sample_bps(tp, sample);
 
-        if (rate_bps > flow->round_rate_bps)
+        /* A hold discarded the previous round, never this new sample. */
+        if (!sample->is_app_limited && rate_bps > flow->round_rate_bps)
             flow->round_rate_bps = rate_bps;
-        if (rate_bps > flow->bw_bps)
+        if (rate_bps > flow->bw_bps &&
+            (!sample->is_app_limited || (flow->bw_bps && !sample->is_retrans))) {
+            if (sample->is_app_limited) {
+                flow->app_bw_bps = rate_bps;
+                flow->app_bw_rounds = 0;
+            }
             flow->bw_bps = rate_bps;
+            flow->cruise_rwnd_holds = 0;
+        }
     }
 
     /* M3's role: per-flow loss-rate EMA (ppm, alpha=1/8 -> ~8-round
@@ -942,50 +1252,55 @@ static __always_inline bool skyline_update_model(struct sock *sk,
      * check). tp->lost counts every segment ever marked lost, including a
      * retransmit that is itself later re-lost; tp->delivered is the
      * cumulative delivered-segment counter both already read elsewhere in
-     * this function.
+     * this function. Wait for at least one minimum window of resolved packets
+     * before folding a sample in, so a trickle of retransmits during a
+     * pinned receive window does not divide prior-flight losses by a handful
+     * of segments and spike loss_rate_ppm toward 100%.
      */
     if (new_round) {
+        __u32 min_sample = (config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND)
+                               ? skyline_min_cwnd(config)
+                               : SKYLINE_MIN_CWND;
         __u32 lost_delta = tp->lost - flow->last_lost;
-        __u64 total = (__u64)lost_delta + delivered_delta;
-        __u32 sample_ppm = total ? 1000000ULL * lost_delta / total : 0U;
+        __u32 loss_delivered_delta = tp->delivered - flow->last_loss_rate_delivered;
+        __u64 total = (__u64)lost_delta + loss_delivered_delta;
 
-        /* In whole permille a steady loss below 8 permille could never
-         * lift this EMA off zero. Round only when M3 consumes the result.
-         */
-        flow->loss_rate_ppm = (flow->loss_rate_ppm * 7U + sample_ppm) / 8U;
-        flow->last_lost = tp->lost;
-        flow->last_loss_rate_delivered = tp->delivered;
+        if (total >= min_sample) {
+            __u32 sample_ppm = (__u32)(1000000ULL * lost_delta / total);
+
+            /* In whole permille a steady loss below 8 permille could never
+             * lift this EMA off zero. Round only when M3 consumes the result.
+             */
+            flow->loss_rate_ppm = (flow->loss_rate_ppm * 7U + sample_ppm) / 8U;
+            flow->last_lost = tp->lost;
+            flow->last_loss_rate_delivered = tp->delivered;
+        }
     }
 
     if (!(config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND)) {
         /* Re-enabling M2 must not replay marks from while it was off. */
         flow->last_delivered_ce = tp->delivered_ce;
     } else if (new_round) {
-        __u64 queue_delay = skyline_queue_delay_us(tp, flow);
-        __u64 max_queue_delay = skyline_max_queue_delay_us(flow, config);
-        bool fresh_ce = tp->delivered_ce != flow->last_delivered_ce;
+        bool was_startup = flow->mode == SKYLINE_MODE_STARTUP;
         bool was_clamped = flow->queue_clamped;
-        bool queued = max_queue_delay && queue_delay > max_queue_delay;
         bool severe = queued && queue_delay > 2 * max_queue_delay;
         bool can_drain = queued && measured_round && skyline_guardrail_gain(config) < 1000U;
+        bool boost_allowed = false;
 
         /* Only continue the trial while queueing is still measurable.
-         * CE alone calls for the ordinary clamp.
+         * CE alone calls for the ordinary clamp. Before restoring the
+         * protected floor, bw_bps includes the new window and any
+         * replacement peak on this boundary ACK.
          */
         if (can_drain)
             flow->queue_clamped = skyline_queue_clamp(tp, flow, max_queue_delay, severe,
-                                                      peak_expiring ? measured_peak : 0, delivered_delta);
+                                                      peak_expiring ? flow->bw_bps : 0, delivered_delta);
         else if (queued || fresh_ce)
             flow->queue_clamped = SKYLINE_CLAMP_NORMAL;
         else
             flow->queue_clamped = SKYLINE_CLAMP_OFF;
-        /* The floor only compensates for our own clamp. Once it clears,
-         * use actual delivery, including a faster boundary ACK. Otherwise
-         * CRUISE applies its full gain to a peak already out of the window.
-         */
-        if (was_clamped && !flow->queue_clamped)
-            flow->bw_bps = max_t(__u64, measured_peak, flow->round_rate_bps);
-        else if (clamp_limited)
+        /* Only a continuing clamp can justify keeping the previous floor. */
+        if (clamp_limited && flow->queue_clamped)
             flow->bw_bps = max_t(__u64, flow->bw_bps, flow->prior_round_bw_bps);
 
         /* Rebuild a full bandwidth window without a clamp or rapid
@@ -1021,13 +1336,15 @@ static __always_inline bool skyline_update_model(struct sock *sk,
          * STARTUP is the only transient state; once it exits to CRUISE
          * there is nothing left to check here every round.
          */
-        if (flow->mode == SKYLINE_MODE_STARTUP) {
+        if (was_startup) {
+            __u64 growth_bps = max_t(__u64, flow->bw_bps, expiring_app_raise);
+
             /* Only a round that put a sample into the filter can show the
              * estimate has stopped growing. A round without one -- every
              * sample app-limited, which is every round of a connection that
              * carries short responses with idle gaps between them
-             * (keep-alive, HTTP/2, a proxy's tunnel) -- leaves bw_bps where
-             * it was. Counted as "grew less than startup_growth_permille",
+             * (keep-alive, HTTP/2, a proxy's tunnel) -- can show growth
+             * but cannot prove a plateau. Counted as "grew less than startup_growth_permille",
              * a few such responses were enough to end STARTUP on whatever
              * the first burst had measured (often an RTT the client's
              * still-small receive window held back), and CRUISE then paced
@@ -1035,14 +1352,24 @@ static __always_inline bool skyline_update_model(struct sock *sk,
              * kernel's BBR leaves app-limited rounds out of the same check
              * (bbr_check_full_bw_reached(), net/ipv4/tcp_bbr.c).
              */
-            if (measured_round) {
-                if (flow->prior_round_bw_bps &&
-                    flow->bw_bps * 1000ULL <
-                        flow->prior_round_bw_bps *
-                            (1000U + config->startup_growth_permille))
-                    flow->plateau_rounds++;
-                else
+            /* At a zero threshold, equality counts only for a measured
+             * round. Carrying an estimate through an app-limited round
+             * or a held trickle must not erase guardrail votes or holds. */
+            if (flow->prior_round_bw_bps &&
+                (measured_round || growth_bps > flow->prior_round_bw_bps) &&
+                growth_bps * 1000ULL >=
+                    flow->prior_round_bw_bps *
+                        (1000U + config->startup_growth_permille)) {
+                flow->plateau_rounds = 0;
+                flow->startup_hold_rounds = 0;
+            } else if (measured_round) {
+                if (!flow->prior_round_bw_bps)
                     flow->plateau_rounds = 0;
+                else if (rwnd_censored && !flow->queue_clamped &&
+                         flow->startup_hold_rounds < config->startup_plateau_rtts)
+                    flow->startup_hold_rounds++;
+                else
+                    flow->plateau_rounds++;
             }
             /* The clamp above slows this round down whatever happens here.
              * Leaving STARTUP is for good, though, and one round over the
@@ -1063,16 +1390,30 @@ static __always_inline bool skyline_update_model(struct sock *sk,
                 flow->plateau_rounds >= config->startup_plateau_rtts) {
                 skyline_transition(sk, flow, SKYLINE_MODE_CRUISE, metric);
                 flow->plateau_rounds = 0;
+                flow->cruise_rwnd_holds = 0;
             }
         } else if (measured_round) {
             skyline_trim_inflation(flow);
+            if (!was_clamped && !flow->queue_clamped)
+                boost_allowed = skyline_trial_loss_boost(tp, flow);
+        }
+        /* Start the reference at CRUISE entry, even if a STARTUP clamp
+         * cleared at a higher rate. A clamp or its release also starts a
+         * fresh reference, including on an unmeasured boundary. */
+        if (flow->mode == SKYLINE_MODE_CRUISE) {
+            /* This slot held the STARTUP hold count until the transition. */
+            flow->boost_round_allowed = boost_allowed;
+            if (was_startup || was_clamped || flow->queue_clamped)
+                skyline_reset_loss_boost(flow);
+            else
+                flow->boost_ref_bps = max_t(__u64, flow->boost_ref_bps, flow->bw_bps);
         }
         /* During a severe queue, wait for two consistent samples for the
          * window trial. Clipping the estimate on a partial flight first
          * would reduce both pacing and cwnd before the trial even starts.
          */
         if (measured_round && flow->queue_clamped && !clamp_limited && !(can_drain && severe))
-            skyline_drop_stale_peak(flow, config);
+            skyline_drop_stale_peak(flow, was_rwnd_limited);
         flow->prior_round_bw_bps = flow->bw_bps;
         flow->ce_round = fresh_ce;
         flow->last_delivered_ce = tp->delivered_ce;
@@ -1262,7 +1603,8 @@ static __always_inline bool skyline_switch_pacing(struct sock *sk,
             __u32 gain = skyline_guardrail_gain(adaptive ? next : old);
 
             if (!ce && !flow->queue_clamped)
-                gain = old->cruise_pacing_permille * skyline_loss_inflation_permille(flow, old) / 1000U;
+                gain = old->cruise_pacing_permille *
+                       skyline_loss_inflation_permille(tp, flow, old, false) / 1000U;
             cap = min_t(__u64, cap, skyline_handoff_limit(tp, flow, next, flow->bw_bps, gain));
         }
     }
@@ -1291,10 +1633,11 @@ static __always_inline __u32 skyline_window_cap(struct tcp_sock *tp,
 /* Keep compensating through queueing. Only a fresh CE mark suppresses the
  * factor for the round. Fixed mode has no delivery estimate, so CRUISE
  * never trims the factor and plateau_rounds stays zero. */
-static __always_inline __u32 skyline_fixed_inflation(struct skyline_flow_state *flow,
+static __always_inline __u32 skyline_fixed_inflation(struct tcp_sock *tp,
+                                                     struct skyline_flow_state *flow,
                                                      const struct skyline_config *config)
 {
-    return flow->ce_round ? 1000U : skyline_loss_inflation_permille(flow, config);
+    return flow->ce_round ? 1000U : skyline_loss_inflation_permille(tp, flow, config, false);
 }
 
 /* The opt-in send budget applies per connection.
@@ -1336,7 +1679,7 @@ static __always_inline __u32 skyline_send_allowance(struct tcp_sock *tp,
     __u64 base = skyline_base_rtt_us(flow);
     __u64 delay = skyline_queue_delay_us(tp, flow);
     __u64 threshold = skyline_max_queue_delay_us(flow, config);
-    __u64 peak = max_t(__u64, flow->bw_samples[0], flow->bw_samples[1]);
+    __u64 peak = skyline_recent_peak(flow);
     __u32 guard = skyline_guardrail_gain(config);
     __u32 cruise = config->cruise_pacing_permille;
     __u32 gain = 0;
@@ -1407,6 +1750,47 @@ static __always_inline bool skyline_guard_handoff(struct sock *sk, struct tcp_so
     return true;
 }
 
+/* Paces a flow that has no bandwidth estimate yet: the window at
+ * the current gain per smoothed RTT, with cwnd / srtt in place
+ * of the estimate. Left alone, the socket keeps whatever rate it had. A low
+ * one from the handshake or an earlier congestion control spreads the initial
+ * window over several round trips. None at all sends it at line rate, into
+ * whatever buffer the path has. Recomputed on every ACK, so it follows slow
+ * start and does not hold it back. Needs M2, whose window this is. Before
+ * the first RTT sample only the caps apply.
+ */
+static __always_inline bool skyline_cold_pacing(struct sock *sk, struct tcp_sock *tp,
+                                               struct skyline_flow_state *flow,
+                                               const struct skyline_config *config)
+{
+    __u64 cap = config->max_pacing_bps ? config->max_pacing_bps : ~0ULL;
+    __u32 rtt = tp->srtt_us >> 3;
+    __u64 rate = cap;
+
+    if (!(config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) ||
+        !(config->feature_mask & SKYLINE_FEATURE_PACING))
+        return false;
+    if (rtt && tp->mss_cache) {
+        __u32 gain = flow->mode == SKYLINE_MODE_STARTUP
+                         ? config->startup_gain_permille : config->cruise_pacing_permille;
+
+        if (flow->queue_clamped)
+            gain = skyline_guardrail_gain(config);
+        rate = (__u64)tp->snd_cwnd * tp->mss_cache * 8ULL * USEC_PER_SEC / rtt;
+        /* A guardrail cut applies to the window rate before the cap. */
+        if (gain >= 1000U)
+            rate = min_t(__u64, rate, cap);
+        rate = rate * gain / 1000U;
+        rate = max_t(__u64, rate, skyline_pacing_floor_bps(tp, flow, config));
+        rate = min_t(__u64, rate, cap);
+        /* fq sets its own status and must keep it. */
+        if (sk->sk_pacing_status == SK_PACING_NONE)
+            sk->sk_pacing_status = SK_PACING_NEEDED;
+    }
+    sk->sk_pacing_rate = min_t(__u64, rate / 8, sk->sk_max_pacing_rate);
+    return true;
+}
+
 static __always_inline void skyline_apply_pacing(struct sock *sk,
                                              struct tcp_sock *tp,
                                              struct skyline_flow_state *flow,
@@ -1437,6 +1821,8 @@ static __always_inline void skyline_apply_pacing(struct sock *sk,
     if (!flow->bw_bps) {
         if ((config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) && flow->handoff_bw_bps &&
             skyline_guard_handoff(sk, tp, flow, config))
+            *paced = true;
+        else if (!flow->handoff_bw_bps && skyline_cold_pacing(sk, tp, flow, config))
             *paced = true;
         return;
     }
@@ -1789,6 +2175,9 @@ void BPF_PROG(skyline_init, struct sock *sk)
         tp->snd_cwnd = min_t(__u32, tp->snd_cwnd, skyline_window_cap(tp, &flow->config));
     skyline_reset_generation(flow, tp, false);
     tp->snd_ssthresh = 0x7fffffffU;
+    /* After the reset, so that no estimate of an earlier use counts. */
+    if (!skyline_fixed_mode(&flow->config))
+        skyline_cold_pacing(sk, tp, flow, &flow->config);
     /* M4 turned off after the handshake ACK. Pace the first flight using
      * the initial window above instead of waiting for another ACK. */
     if (paced && !(flow->config.feature_mask & SKYLINE_FEATURE_PACING) &&
@@ -1883,7 +2272,7 @@ void BPF_PROG(skyline_cong_control, struct sock *sk, __u32 ack, int flag,
      * path unchanged (B1/B2 neutrality).
      */
     if (skyline_fixed_mode(config)) {
-        skyline_fixed_send(sk, tp, config, skyline_fixed_inflation(flow, config), false);
+        skyline_fixed_send(sk, tp, config, skyline_fixed_inflation(tp, flow, config), false);
         paced = true;
     } else {
         __u32 inflation = 1000U;
@@ -1891,7 +2280,7 @@ void BPF_PROG(skyline_cong_control, struct sock *sk, __u32 ack, int flag,
 
         /* Share the updated loss estimate between pacing and cwnd on this ACK. */
         if (flow->bw_bps && (config->feature_mask & (SKYLINE_FEATURE_ADAPTIVE_CWND | SKYLINE_FEATURE_PACING)))
-            inflation = skyline_loss_inflation_permille(flow, config);
+            inflation = skyline_loss_inflation_permille(tp, flow, config, true);
         /* A configuration change resets recovery_active, but cannot end
          * TCP recovery. Gate only the extra CRUISE allowance here. */
         if ((config->feature_mask & SKYLINE_FEATURE_ADAPTIVE_CWND) &&

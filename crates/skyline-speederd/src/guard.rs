@@ -41,6 +41,8 @@
 //! write. The daemon's own stop writes no sysctl at all (by request: the
 //! operator does not want `fallback_cc` written on stop).
 
+mod limits;
+
 use crate::{set_default_congestion_control, CONGESTION_CONTROL_SYSCTL, SKYLINE_CC_NAME};
 use anyhow::{anyhow, bail, Context, Result};
 use skyline_common::{GuardDevice, GuardLive, GuardStatus, SkylineConfig};
@@ -215,6 +217,8 @@ pub(crate) trait Host: Send + Sync {
     fn set_congestion_control(&self, name: &str) -> Result<()>;
     fn default_qdisc(&self) -> Result<String>;
     fn set_default_qdisc(&self, kind: &str) -> Result<()>;
+    fn tcp_recovery(&self) -> Result<u32>;
+    fn set_tcp_recovery(&self, value: u32) -> Result<()>;
     fn tcp_wmem(&self) -> Result<Wmem>;
     fn set_tcp_wmem(&self, value: &Wmem) -> Result<()>;
     /// The hold a previous instance left (`WMEM_HOLD_FILE`), if any.
@@ -280,6 +284,16 @@ impl Host for SystemHost {
         // needs no `modprobe sch_fq` of its own.
         fs::write(DEFAULT_QDISC_SYSCTL, kind)
             .with_context(|| format!("set default_qdisc to {kind}"))
+    }
+
+    fn tcp_recovery(&self) -> Result<u32> {
+        read_sysctl("/proc/sys/net/ipv4/tcp_recovery")?
+            .parse()
+            .context("parse tcp_recovery")
+    }
+
+    fn set_tcp_recovery(&self, value: u32) -> Result<()> {
+        fs::write("/proc/sys/net/ipv4/tcp_recovery", value.to_string()).context("set tcp_recovery")
     }
 
     fn tcp_wmem(&self) -> Result<Wmem> {
@@ -507,6 +521,8 @@ pub(crate) fn run_bounded(
 /// One mq child as `tc qdisc show` prints it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MqChild {
+    major: u32,
+    flow_limit: Option<u32>,
     kind: String,
     /// The parent exactly as tc printed it: "8001:1", or ":1" under an mq with
     /// handle 0. Also what `tc qdisc replace ... parent` takes back.
@@ -518,6 +534,7 @@ struct MqChild {
 /// An interface's root qdisc, from `tc qdisc show dev <if>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RootQdisc {
+    flow_limit: Option<u32>,
     kind: String,
     /// Major number of the root's handle ("8001:" -> 0x8001). 0 is the handle
     /// the kernel gives a qdisc it attaches by itself.
@@ -651,6 +668,8 @@ impl RootQdisc {
                 .filter_map(|line| {
                     let parent = line.parent?;
                     (major_of(parent) == Some(root.major)).then(|| MqChild {
+                        major: line.major,
+                        flow_limit: limits::parse(&line.options),
                         kind: line.kind.to_owned(),
                         parent: parent.to_owned(),
                         shaping: cake_shaping(line.kind, &line.options),
@@ -661,6 +680,7 @@ impl RootQdisc {
             Vec::new()
         };
         Some(Self {
+            flow_limit: limits::parse(&root.options),
             kind: root.kind.to_owned(),
             major: root.major,
             shaping: cake_shaping(root.kind, &root.options),
@@ -1094,6 +1114,7 @@ fn stuck_note(label: &str, stuck: &Stuck, interval: Duration) -> String {
 
 #[derive(Debug, Default)]
 struct GuardState {
+    flow_limit: Option<u32>,
     armed: bool,
     checks: u64,
     cc_restored: u64,
@@ -1384,6 +1405,15 @@ fn enforce(
                 interval: settings.interval,
             };
             enforce_interface_qdiscs(interface, host, state, pass, &mut report);
+            if let Some(limit) = state.flow_limit {
+                match limits::apply(host, interface, limit, || Ok(())) {
+                    Ok(true) => report
+                        .corrections
+                        .push(format!("{interface}: fq flow_limit -> {limit}")),
+                    Ok(false) => {}
+                    Err(error) => report.errors.push(format!("{error:#}")),
+                }
+            }
         }
     }
 
@@ -1449,10 +1479,12 @@ pub(crate) struct Guard {
 
 impl Guard {
     pub(crate) fn new(config: &SkylineConfig) -> Self {
-        Self::with_host(
+        let guard = Self::with_host(
             Settings::from_config(config),
             Arc::new(SystemHost::new(config)),
-        )
+        );
+        lock(&guard.state).flow_limit = config.guard.flow_limit;
+        guard
     }
 
     fn with_host(settings: Settings, host: Arc<dyn Host>) -> Self {
@@ -1548,6 +1580,7 @@ impl Guard {
             let state = lock(&self.state);
             GuardStatus {
                 armed: state.armed,
+                flow_limit: state.flow_limit,
                 interval_s: self.settings.interval_s,
                 qdisc: self.settings.qdisc,
                 checks: state.checks,
@@ -1577,6 +1610,7 @@ impl Guard {
             .interface
             .as_deref()
             .filter(|interface| self.host.interface_exists(interface));
+        let mut flow_limit = None;
         let (interface_qdisc, devices) = match interface {
             None => (None, Vec::new()),
             Some(interface) => {
@@ -1587,7 +1621,9 @@ impl Guard {
                 };
                 // The managed set exists only while the guard owns qdiscs.
                 let devices = if self.settings.qdisc {
-                    managed_devices(&*self.host, interface, root)
+                    let managed = managed_devices(&*self.host, interface, root);
+                    flow_limit = limits::uniform(&managed);
+                    managed
                         .targets
                         .into_iter()
                         .map(|target| GuardDevice {
@@ -1602,6 +1638,7 @@ impl Guard {
             }
         };
         GuardLive {
+            flow_limit,
             tcp_congestion_control: self.host.congestion_control().unwrap_or_default(),
             default_qdisc: self.host.default_qdisc().unwrap_or_default(),
             tcp_wmem: self.host.tcp_wmem().ok().map(|value| format_wmem(&value)),
@@ -2099,6 +2136,7 @@ qdisc cake 0: parent 8001:1 bandwidth unlimited \n";
     }
 
     struct Fake {
+        recovery: u32,
         cc: String,
         default_qdisc: String,
         tcp_wmem: Wmem,
@@ -2125,6 +2163,7 @@ qdisc cake 0: parent 8001:1 bandwidth unlimited \n";
         fn new(cc: &str, default_qdisc: &str, show: &str, tx_queues: usize) -> Arc<Self> {
             let host = Arc::new(Self {
                 inner: Mutex::new(Fake {
+                    recovery: 1,
                     cc: cc.to_owned(),
                     default_qdisc: default_qdisc.to_owned(),
                     tcp_wmem: KERNEL_WMEM,
@@ -2203,10 +2242,15 @@ qdisc cake 0: parent 8001:1 bandwidth unlimited \n";
                 .fresh_mq_children
                 .clone()
                 .unwrap_or_else(|| self.default_qdisc.clone());
+            let options = if children == FQ {
+                "flow_limit 100p "
+            } else {
+                ""
+            };
             let mut show = format!("qdisc mq {handle:x}: root \n");
             for queue in (1..=tx_queues).rev() {
                 show.push_str(&format!(
-                    "qdisc {children} 0: parent {handle:x}:{queue:x} \n"
+                    "qdisc {children} 0: parent {handle:x}:{queue:x} {options}\n"
                 ));
             }
             show
@@ -2233,6 +2277,14 @@ qdisc cake 0: parent 8001:1 bandwidth unlimited \n";
                 bail!("set default_qdisc to {kind}: No such file or directory");
             }
             fake.default_qdisc = kind.to_owned();
+            Ok(())
+        }
+
+        fn tcp_recovery(&self) -> Result<u32> {
+            Ok(self.fake().recovery)
+        }
+        fn set_tcp_recovery(&self, value: u32) -> Result<()> {
+            self.fake().recovery = value;
             Ok(())
         }
 
@@ -2299,7 +2351,7 @@ qdisc cake 0: parent 8001:1 bandwidth unlimited \n";
             fake.tc_calls.push(args.join(" "));
             let (name, tail) = match args {
                 ["qdisc", verb, "dev", name, tail @ ..]
-                    if *verb == "show" || *verb == "replace" =>
+                    if matches!(*verb, "show" | "replace" | "change") =>
                 {
                     ((*name).to_owned(), tail)
                 }
@@ -2324,6 +2376,33 @@ qdisc cake 0: parent 8001:1 bandwidth unlimited \n";
             }
             let current = RootQdisc::parse(&current_show);
             let show = match tail {
+                [where_ @ .., "fq", "flow_limit", limit]
+                    if matches!(args[1], "change" | "replace") =>
+                {
+                    let selector = format!(" {} ", where_.join(" "));
+                    current_show
+                        .lines()
+                        .map(|line| {
+                            if !line.contains(&selector) {
+                                return format!("{line}\n");
+                            }
+                            let old = line
+                                .split_once("flow_limit ")
+                                .unwrap()
+                                .1
+                                .split_whitespace()
+                                .next()
+                                .unwrap();
+                            format!(
+                                "{}\n",
+                                line.replace(
+                                    &format!("flow_limit {old}"),
+                                    &format!("flow_limit {limit}p")
+                                )
+                            )
+                        })
+                        .collect()
+                }
                 ["root", "mq"] => {
                     // Fact from a 6.12 host: over an mq tc created this is a
                     // same-kind change that returns 0 and changes nothing.
@@ -2543,6 +2622,75 @@ qdisc cake 0: parent 8001:1 bandwidth unlimited \n";
 
     fn tick(guard: &Guard, now: Instant) -> PassReport {
         periodic_pass(&guard.settings, &*guard.host, &guard.state, now).expect("armed")
+    }
+
+    #[test]
+    fn retransmission_profile_applies_to_fq_and_recovers_after_drift() {
+        for (show, queues) in [(FQ_ROOT, 1), (MQ_DEFAULT_FQ, 4)] {
+            let host = FakeHost::new("skyline_cc", "fq", show, queues);
+            let guard = guard(&host, true);
+            assert!(guard.publish_retransmits(3, 200, || Ok(())).is_err());
+            guard.arm_and_enforce();
+            assert_eq!(guard.status().flow_limit, None);
+            assert_eq!(guard.status().live.flow_limit, Some(100));
+            guard.publish_retransmits(3, 200, || Ok(())).unwrap();
+            assert_eq!(host.fake().recovery, 3);
+            assert_eq!(guard.status().flow_limit, Some(200));
+            assert_eq!(guard.status().live.flow_limit, Some(200));
+            assert_eq!(host.show("eth0").matches("flow_limit 200p").count(), queues);
+            if queues == 4 {
+                assert!(host
+                    .fake()
+                    .tc_calls
+                    .iter()
+                    .any(|s| s == "qdisc replace dev eth0 root mq"));
+            }
+            host.set_show("eth0", show);
+            tick(&guard, Instant::now());
+            assert_eq!(guard.status().live.flow_limit, Some(200));
+            guard.disarm_and(|| ());
+            assert!(guard.publish_retransmits(3, 200, || Ok(())).is_err());
+        }
+    }
+
+    #[test]
+    fn failed_redundancy_write_restores_recovery_and_each_queue() {
+        let show = MQ_DEFAULT_FQ
+            .replace("mq 0:", "mq 8012:")
+            .replace("parent :", "parent 8012:")
+            .replacen("flow_limit 100p", "flow_limit 123p", 1);
+        let host = FakeHost::new("skyline_cc", "fq", &show, 4);
+        let guard = guard(&host, true);
+        guard.arm_and_enforce();
+        let result = guard.publish_retransmits(3, 200, || {
+            assert_eq!(host.fake().recovery, 3);
+            assert_eq!(host.show("eth0").matches("flow_limit 200p").count(), 4);
+            bail!("map update failed")
+        });
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("map update failed"));
+        assert_eq!(host.fake().recovery, 1);
+        assert_eq!(host.show("eth0"), show);
+        assert_eq!(guard.status().flow_limit, None);
+        assert_eq!(guard.status().live.flow_limit, None);
+    }
+
+    #[test]
+    fn retransmission_profile_requires_readable_and_writable_fq() {
+        for show in [CAKE_SHAPED, "qdisc fq 1: root\n", FQ_ROOT] {
+            let host = FakeHost::new("skyline_cc", "fq", show, 1);
+            let guard = guard(&host, true);
+            guard.arm_and_enforce();
+            host.fake().ignore_replace = true;
+            assert!(guard
+                .publish_retransmits(3, 200, || panic!("must not publish"))
+                .is_err());
+            assert_eq!(host.fake().recovery, 1);
+            assert_eq!(host.show("eth0"), show);
+            assert_eq!(guard.status().flow_limit, None);
+        }
     }
 
     #[test]

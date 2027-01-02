@@ -84,7 +84,9 @@ sudo ./install.sh --reset-tuning     # 설치 또는 업그레이드 시 대상 
 sudo ./install.sh --uninstall --restore-pre-install   # 제거 후 설치 전의 혼잡 제어와 qdisc로 되돌림
 ```
 
-기본값은 적응형 모드입니다. `adaptive-cwnd`와 `pacing`이 모두 켜져 있을 때 `--fixed-100`은 연결당 목표를 100 Mbps로 고정합니다. 고정 모드에서는 손실 보상이 기본적으로 꺼져 있고 적응형 모드의 기본 보상 한도는 10%입니다. 고정 모드에서 손실을 보상하려면 `loss-classifier`를 켜고 `fixed_loss_inflation_max_ratio`를 0보다 크게 설정하세요. 속도 상한은 그대로 적용됩니다. 업그레이드 후에도 선택한 모드가 유지되며 `ssctl status`로 확인할 수 있습니다.
+기본값은 적응형 모드입니다. `adaptive-cwnd`와 `pacing`이 모두 켜져 있을 때 `--fixed-100`은 연결당 목표를 100 Mbps로 고정합니다. 고정 모드에서는 손실 보상이 기본적으로 꺼져 있습니다. 고정 모드에서 손실을 보상하려면 `loss-classifier`를 켜고 `fixed_loss_inflation_max_ratio`를 0보다 크게 설정하세요. 속도 상한은 그대로 적용됩니다. 업그레이드 후에도 선택한 모드가 유지되며 `ssctl status`로 확인할 수 있습니다.
+
+적응형 모드에서는 기본 설정 파일의 `loss_inflation_max_ratio` 값이 0.10이므로 평소에는 패킷 손실률 10%까지 보상합니다. ABI 10에서는 전달 속도가 떨어져도 큐 지연이 낮으면 CRUISE 단계에서 일시적으로 최대 45%의 손실률까지 보상을 시도할 수 있습니다. `loss_inflation_max_ratio`를 0으로 설정하면 적응형 모드의 일반 보상과 시험적 보상이 모두 꺼집니다.
 
 업그레이드할 때는 설치 스크립트를 다시 실행하면 됩니다. 진행 중인 흐름을 최대 60초 동안 드레인한 뒤 `skyline_cc`를 다시 적용합니다. 새로 설치할 때 기본값은 `cruise_pacing_gain = 1.10`입니다. 업그레이드 시 기존 설정이 유지됩니다. `--reset-tuning`을 추가하면 대상 버전의 기본값을 적용하며, 설정 파일을 변경하기 전에 백업합니다.
 
@@ -101,6 +103,8 @@ sudo ssctl set-module-config --max-pacing-mbps 500   # 전체 덮어쓰기: 지�
 ```
 
 v0.6.4부터 `ssctl mode`로 재설치나 재시작 없이 모드를 전환하고 저장할 수 있습니다. 이전 버전에서는 먼저 클라이언트와 데몬을 업데이트하고 systemd를 사용한다면 서비스 유닛도 업데이트하세요.
+
+가속과 TC, fq 보호 기능이 켜진 호스트에서 `sudo ssctl enable-retransmits`를 실행하면 설정을 즉시 적용하고 저장합니다. 핸드셰이크, 처음 64 KiB의 데이터와 모든 재전송의 복사본을 10밀리초 후에 보내고 호스트의 `tcp_recovery`를 `3`으로, 관리 대상 fq 큐의 `flow_limit`을 `200`으로 설정합니다. 재전송 복제는 기본적으로 꺼져 있으며 켜면 트래픽이 늘 수 있습니다. `ssctl status`와 `ssctl flows`로 확인하세요.
 
 기본값은 튜닝을 거친 값이므로 대부분의 환경에서는 그대로 두면 됩니다. `ssctl set-module-config`로 바꾼 설정은 데몬이 재시작될 때까지만 유지되므로, 계속 쓰려면 `/etc/skyline-speeder/speeder.toml`에 반영하세요.
 

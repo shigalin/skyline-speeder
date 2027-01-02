@@ -595,6 +595,22 @@ fn guard_section(
     if guard.tcp_wmem_max != 0 {
         wmem_row(page, theme, guard);
     }
+    if let Some(target) = guard.flow_limit {
+        let actual = live
+            .flow_limit
+            .map_or_else(|| "mixed or unavailable".to_owned(), |v| v.to_string());
+        page.row(
+            if !guard.armed {
+                Mark::Off
+            } else if live.flow_limit == Some(target) {
+                Mark::Good
+            } else {
+                Mark::Warn
+            },
+            "fq flow_limit",
+            &format!("{actual} (configured {target} packets per flow)"),
+        );
+    }
     if guard.qdisc {
         let dq_ok = live.default_qdisc == "fq";
         page.row(
@@ -1106,8 +1122,19 @@ fn send_parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus, f
     page.row(
         if m3 { Mark::Good } else { Mark::Off },
         "loss compensation",
-        &format!("for loss up to {}%", loss_ceiling_percent(tuning)),
+        &format!("baseline for loss up to {}%", loss_ceiling_percent(tuning)),
     );
+    if m2
+        && m3
+        && m4
+        && tuning.bw_window_rtts > 3
+        && (tuning.max_queue_delay_ms > 0 || (tuning.max_queue_delay_ratio * 1000.0).round() > 0.0)
+        && loss_ceiling_percent(tuning) < 45.0
+    {
+        page.note(
+            "With ABI 10, CRUISE can temporarily compensate for up to 45% loss on short queues.",
+        );
+    }
     page.row(
         if m2 || m4 { Mark::Good } else { Mark::Off },
         "bandwidth estimate",
@@ -1231,14 +1258,29 @@ fn parameters(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus) {
 
     let redundancy = &status.redundancy;
     if redundancy.active {
+        let undone = redundancy
+            .config
+            .rack_undoes_copies(status.rack_tuning.live.tcp_recovery);
         page.row(
-            Mark::Good,
+            if undone { Mark::Warn } else { Mark::Good },
             "first-flight copies",
             &format!(
-                "handshake + first {} KiB of each connection sent twice, the copy +{} ms",
-                redundancy.config.first_kib, redundancy.config.delay_ms
+                "handshake + first {} KiB{} of each connection sent twice, the copy +{} ms",
+                redundancy.config.first_kib,
+                if redundancy.config.retransmits {
+                    " + all retransmissions"
+                } else {
+                    ""
+                },
+                redundancy.config.delay_ms
             ),
         );
+        if undone {
+            page.note(
+                "copied retransmissions gain little while net.ipv4.tcp_recovery lacks bit 0x2: \
+                 set tcp_recovery = 3 in [rack_tuning] and restart skyline-speederd",
+            );
+        }
     } else if redundancy.config.enabled && draining(status) {
         page.row(
             Mark::Off,
@@ -1495,10 +1537,15 @@ fn side_programs(page: &mut Page<'_>, theme: &Theme, status: &RuntimeStatus) {
                     },
                     "first-flight copies",
                     &format!(
-                        "{} sent, {} ({} handshakes){}",
+                        "{} sent, {} ({} handshakes{}){}",
                         count(copies.packets),
                         bytes(copies.bytes),
                         count(copies.handshakes),
+                        if copies.retransmits == 0 {
+                            String::new()
+                        } else {
+                            format!(", {} retransmissions", count(copies.retransmits))
+                        },
                         if copies.clone_failed == 0 {
                             String::new()
                         } else {
@@ -1796,6 +1843,7 @@ mod tests {
                     handshakes: 9_870,
                     clone_failed: 0,
                     abi_mismatch: 0,
+                    retransmits: 0,
                 }),
             },
             module_tuning: ModuleTuningConfig::from_config(&shipped),
@@ -1813,6 +1861,7 @@ mod tests {
                 notes: Vec::new(),
             },
             guard: GuardStatus {
+                flow_limit: None,
                 armed: true,
                 interval_s: 5,
                 qdisc: true,
@@ -1827,6 +1876,7 @@ mod tests {
                 last_correction_unix_s: None,
                 last_error: None,
                 live: GuardLive {
+                    flow_limit: None,
                     tcp_congestion_control: SKYLINE_CC_NAME.to_owned(),
                     default_qdisc: "fq".to_owned(),
                     tcp_wmem: Some("4096 16384 67108864".to_owned()),
@@ -1895,6 +1945,31 @@ mod tests {
             status: Some(status),
             flows,
         }
+    }
+
+    #[test]
+    fn loss_trial_note_requires_an_eligible_adaptive_path() {
+        let theme = theme();
+        let mut config = healthy();
+        config.modules.push(Module::LossClassifier);
+        let shows_trial = |state: &RuntimeStatus| {
+            flows(&theme, &reply(state.clone(), None)).contains("up to 45% loss")
+        };
+        assert!(shows_trial(&config));
+        config.fixed_100_mbps = true;
+        assert!(!shows_trial(&config));
+        config.fixed_100_mbps = false;
+        config.module_tuning.bw_window_rtts = 3;
+        assert!(!shows_trial(&config));
+        config.module_tuning.bw_window_rtts = 4;
+        for ratio in [0.0, 0.45, 0.50] {
+            config.module_tuning.loss_inflation_max_ratio = ratio;
+            assert!(!shows_trial(&config));
+        }
+        config.module_tuning.loss_inflation_max_ratio = 0.10;
+        config.module_tuning.max_queue_delay_ms = 0;
+        config.module_tuning.max_queue_delay_ratio = 0.0;
+        assert!(!shows_trial(&config));
     }
 
     #[test]
@@ -2077,7 +2152,18 @@ mod tests {
         assert!(text
             .contains("handshake + first 64 KiB of each connection sent twice, the copy +10 ms"));
         assert!(text.contains("52,113 sent"));
-        assert!(text.contains("9,870 handshakes"));
+        assert!(text.contains("(9,870 handshakes)"));
+
+        let mut retransmits = healthy();
+        retransmits.redundancy.config.retransmits = true;
+        retransmits.redundancy.stats.as_mut().unwrap().retransmits = 41_002;
+        let text = flows(&theme, &reply(retransmits.clone(), Some(sample_flows())));
+        assert!(text.contains("first 64 KiB + all retransmissions of each connection sent twice"));
+        assert!(text.contains("(9,870 handshakes, 41,002 retransmissions)"));
+        assert!(text.contains("retransmissions gain little"));
+        retransmits.rack_tuning.live.tcp_recovery = Some(3);
+        let text = flows(&theme, &reply(retransmits, Some(sample_flows())));
+        assert!(!text.contains("retransmissions gain little"));
 
         let mut missing_tc = healthy();
         missing_tc.redundancy.active = false;

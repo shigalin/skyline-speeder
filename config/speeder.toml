@@ -146,8 +146,8 @@ guardrail_gain = 0.8
 # M3 is a single loss-rate compensation factor (1/(1-p); see the doc comment of
 # skyline_loss_inflation_permille() in bpf/skyline_cc.bpf.c), with no
 # multi-way loss classification -- in the target environment "never cut the
-# window for a loss" is the right answer. Compensation is capped at 0.10 (at
-# most 1.11x): enough to offset the bandwidth underestimate that single-digit
+# window for a loss" is the right answer. The baseline ceiling is 0.10
+# (1.111x), enough to offset the bandwidth underestimate that single-digit
 # percentages of random loss cause. Capped higher, it is a positive feedback
 # loop on a congestion bottleneck -- the more it loses, the more it compensates,
 # the more it sends, the more it loses -- that only the guardrail, or CRUISE
@@ -156,6 +156,10 @@ guardrail_gain = 0.8
 # than 95% of either the previous or the updated bandwidth estimate,
 # or the estimate grows by more than 5%. With bw_window_rtts = 1, any
 # drop below the previous estimate restores full compensation.
+# With M2, M3 and M4 on and bw_window_rtts > 3, adaptive CRUISE can raise
+# a lower positive ceiling to 0.45 (1.818x) for a trial on short queues.
+# Three low measured rounds or a >5% drop from the reference can trigger it.
+# A guardrail trip ends the trial. Zero disables all compensation.
 # Where a link really has 10%-20% purely random loss (the environment
 # docs/04-performance-report.md measured), set it back to 0.5 (2.0x, covering
 # that upper loss bound with headroom for the retransmission overhead).
@@ -232,10 +236,16 @@ dscp_value = 0
 # connection has a congestion control. Nothing is copied before
 # `ssctl enable` or after `ssctl drain`. Omitting the table keeps it on with
 # these values; `ssctl set-redundancy` / `reset-redundancy` change it live.
+# retransmits = true copies every retransmission of a skyline_cc connection as
+# well, for bulk transfers on a path that loses packets at random; it sends
+# more the more is lost. Set tcp_recovery = 3 in [rack_tuning] with it: the
+# receiver reports each copy that arrives beside its original, and with the
+# kernel's default of 1 RACK then waits longer before it calls a segment lost.
 [redundancy]
 enabled = true
 first_kib = 64   # 1..=1024
 delay_ms = 10    # 0..=100
+retransmits = false
 
 # While skyline_cc is enabled, skyline-speederd re-checks every interval_s
 # seconds that the host default congestion control is still skyline_cc and (if
@@ -250,6 +260,9 @@ delay_ms = 10    # 0..=100
 # the kernel default there), the NICs under it are checked instead -- never a
 # VM's tap or a container's veth.
 [guard]
+# Optional packets per flow on every managed fq queue. Omit to leave
+# the kernel or operator limit alone. ssctl enable-retransmits saves 200.
+# flow_limit = 200
 interval_s = 5
 # false leaves every qdisc alone (skyline-speederd then owns only the
 # congestion control and tcp_wmem_max).

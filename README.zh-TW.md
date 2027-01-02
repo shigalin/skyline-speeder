@@ -84,7 +84,9 @@ sudo ./install.sh --reset-tuning     # 安裝或升級時，套用目標版本�
 sudo ./install.sh --uninstall --restore-pre-install   # 解除安裝，並還原安裝前的壅塞控制與 qdisc
 ```
 
-預設使用自適應模式。啟用 `adaptive-cwnd` 和 `pacing` 後，`--fixed-100` 將每條連線的目標設為 100 Mbps。固定模式預設不補償封包遺失，自適應模式的補償上限預設為 10%。若要開啟固定模式的補償，請啟用 `loss-classifier` 並將 `fixed_loss_inflation_max_ratio` 設為大於 0 的值。硬性上限仍生效。升級保留所選模式，可用 `ssctl status` 查看。
+預設使用自適應模式。啟用 `adaptive-cwnd` 和 `pacing` 後，`--fixed-100` 將每條連線的目標設為 100 Mbps。固定模式預設不補償封包遺失。若要開啟固定模式的補償，請啟用 `loss-classifier` 並將 `fixed_loss_inflation_max_ratio` 設為大於 0 的值。硬性上限仍生效。升級保留所選模式，可用 `ssctl status` 查看。
+
+自適應模式下，設定範本將 `loss_inflation_max_ratio` 設為 0.10，即一般補償按最高 10% 的封包遺失率計算。使用 ABI 10 時，若交付速率下降且排隊延遲較低，CRUISE 階段可短暫嘗試按最高 45% 的封包遺失率補償。將 `loss_inflation_max_ratio` 設為 0 可同時關閉自適應模式的一般補償和試探補償。
 
 升級只要再跑一次安裝腳本：它會先讓現有連線排空（最多等 60 秒），再重新掛載 `skyline_cc`。 全新安裝時，巡航傳送增益預設為 `cruise_pacing_gain = 1.10`。升級時預設保留原有參數。加上 `--reset-tuning` 可套用目標版本的預設參數，設定有變更時會先備份。
 
@@ -101,6 +103,8 @@ sudo ssctl set-module-config --max-pacing-mbps 500   # 整體覆寫：沒寫到�
 ```
 
 從 v0.6.4 起，`ssctl mode` 可線上切換並儲存模式，無須重新安裝或重新啟動。舊版使用者須先升級用戶端與常駐程式，使用 systemd 時也須更新服務單元。
+
+在已啟用加速、TC 和 fq 防護的主機上，執行 `sudo ssctl enable-retransmits` 即可套用並儲存整組設定。交握、前 64 KiB 的資料和所有重傳都會多送一份，副本延遲 10 毫秒。主機的 `tcp_recovery` 會設為 `3`，受管 fq 佇列的 `flow_limit` 會設為 `200`。額外重傳預設關閉，啟用後可能增加流量。請用 `ssctl status` 和 `ssctl flows` 確認。
 
 預設參數已經調校好，絕大多數情況不需要改。`ssctl set-module-config` 的修改在常駐程式重新啟動後就會失效；想長期保留，請寫進 `/etc/skyline-speeder/speeder.toml`。
 

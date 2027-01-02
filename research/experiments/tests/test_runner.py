@@ -70,6 +70,10 @@ class RunnerTests(unittest.TestCase):
             command,
             ["sudo", "ssctl", "set-redundancy", "--first-kib", "32", "--delay-ms", "5"],
         )
+        command = redundancy_command(
+            _parse_redundancy({"enabled": True, "retransmits": True})
+        )
+        self.assertEqual(command[-1], "--retransmits")
 
     def test_execution_identity_ignores_mutable_runtime_fields(self):
         first = {

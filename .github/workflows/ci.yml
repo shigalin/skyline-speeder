@@ -5,8 +5,8 @@
 #
 #   CAN   compile the three CO-RE BPF objects -- against the runner's own
 #         kernel BTF, and against the pinned reference header the release
-#         builds with -- build and test the Rust control plane, lint the
-#         shell scripts, run the experiment-harness unit tests. Main pushes and
+#         builds with -- replay ACKs on the host, build and test the Rust
+#         control plane, lint shell scripts and run the harness unit tests. Main pushes and
 #         manual runs also package both builds for unsigned local testing.
 #   CANNOT load any BPF object: no job runs the kernel verifier, so a green
 #         check says nothing about whether the objects load. That is checked by
@@ -207,6 +207,9 @@ jobs:
           bpftool version
           make bpf BPFTOOL="$(command -v bpftool)"
           ls -l build/bpf/
+
+      - name: Replay congestion-control ACKs on the host
+        run: make test-cc
 
       # An object without .BTF.ext carries no CO-RE relocation records, which
       # would mean its field offsets are baked in and it only works on the

@@ -19,7 +19,7 @@ use thiserror::Error;
 /// `bpf/include/skyline_abi.h`'s top-of-file comment for what the current
 /// layout encodes (target deployment envelope, M2/M3 semantics, the
 /// queue-delay/ECN guardrail's `guardrail_gain_permille`).
-pub const ABI_VERSION: u32 = 9;
+pub const ABI_VERSION: u32 = 10;
 
 /// `SKYLINE_BW_SAMPLES` in `bpf/include/skyline_abi.h`: the slots of the
 /// per-flow bandwidth filter, and so the largest `bw_window_rtts`. 20 from ABI
@@ -143,11 +143,12 @@ pub struct AdaptiveCwndConfig {
 /// loss" is the correct default in the target deployment regime.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LossClassifierConfig {
-    /// Ceiling on the measured per-flow loss rate that
+    /// Baseline ceiling on the measured per-flow loss rate that
     /// `skyline_loss_inflation_permille()` will compensate for when inflating
     /// every BDP-derived cwnd target and the pacing rate (bw_bps is a
     /// *delivered*-rate filter and so under-provisions by (1-p) at loss
-    /// rate p). 0.0 = disabled (inflation always exactly 1.0x).
+    /// rate p). Adaptive CRUISE can temporarily raise a lower positive
+    /// ceiling to 0.45. 0.0 disables both regular and trial compensation.
     // Omitted adaptive ceilings in legacy files disabled compensation.
     #[serde(default)]
     pub loss_inflation_max_ratio: f64,
@@ -351,7 +352,8 @@ impl Default for RetransmitDscpConfig {
 /// skyline_cc is enabled, every SYN-ACK this host sends, every SYN of a
 /// skyline_cc socket and every segment that starts within the first
 /// `first_kib` KiB a skyline_cc connection sends goes out twice, the copy
-/// `delay_ms` after the original.
+/// `delay_ms` after the original. With `retransmits`, so does every
+/// retransmission of such a connection.
 ///
 /// On by default -- also for an installed configuration without the table,
 /// which is never overwritten on upgrade: a short response on a lossy path
@@ -371,6 +373,10 @@ pub struct RedundancyConfig {
     /// How long after the original the copy leaves, held by the fq qdisc.
     /// 0..=100.
     pub delay_ms: u32,
+    /// Copies every retransmission of a skyline_cc connection as well, not
+    /// only those in its first `first_kib` KiB. Off by default. Worth its
+    /// bytes only with a static RACK window, see `rack_undoes_copies`.
+    pub retransmits: bool,
 }
 
 impl RedundancyConfig {
@@ -393,7 +399,17 @@ impl RedundancyConfig {
             enabled: u32::from(self.enabled && active),
             bytes: self.first_kib.saturating_mul(1024),
             delay_us: self.delay_ms.saturating_mul(1000),
+            retransmits: u32::from(self.retransmits),
         }
+    }
+
+    /// Whether the live `net.ipv4.tcp_recovery` takes back what copying
+    /// retransmissions gains. A copy that arrives beside its original makes
+    /// the receiver send a DSACK, which RACK reads as reordering: it waits
+    /// longer, up to a whole RTT, before it calls a segment lost. Bit 0x2
+    /// (TCP_RACK_STATIC_REO_WND) keeps that wait fixed.
+    pub fn rack_undoes_copies(&self, tcp_recovery: Option<u32>) -> bool {
+        self.enabled && self.retransmits && tcp_recovery.is_some_and(|mask| mask & 0x2 == 0)
     }
 }
 
@@ -403,6 +419,7 @@ impl Default for RedundancyConfig {
             enabled: true,
             first_kib: 64,
             delay_ms: 10,
+            retransmits: false,
         }
     }
 }
@@ -433,6 +450,9 @@ impl Default for RedundancyConfig {
 /// Independent of `KernelConfig`/`ABI_VERSION`: nothing here reaches BPF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardConfig {
+    /// Packets per flow on managed fq queues. None leaves the limit alone.
+    #[serde(default)]
+    pub flow_limit: Option<u32>,
     /// Seconds between re-checks while skyline_cc is enabled. 0 turns the
     /// periodic re-check off; `ssctl enable` still applies everything once.
     #[serde(default = "default_guard_interval_s")]
@@ -463,6 +483,7 @@ impl Default for GuardConfig {
         Self {
             interval_s: DEFAULT_GUARD_INTERVAL_S,
             qdisc: true,
+            flow_limit: None,
             tcp_wmem_max: DEFAULT_TCP_WMEM_MAX,
         }
     }
@@ -655,6 +676,101 @@ pub struct SkylineConfig {
 }
 
 impl SkylineConfig {
+    /// Set only the six values in the persistent retransmission profile.
+    pub fn enable_retransmits(&mut self) {
+        self.redundancy = RedundancyConfig {
+            enabled: true,
+            first_kib: 64,
+            delay_ms: 10,
+            retransmits: true,
+        };
+        self.rack_tuning.tcp_recovery = Some(3);
+        self.guard.flow_limit = Some(200);
+    }
+
+    /// Preserve comments, other tables and any differences between saved
+    /// and temporary live settings. Never serialize the daemon's live copy.
+    pub fn with_retransmits(content: &str) -> Result<String, ConfigError> {
+        type Section =
+            toml::Spanned<std::collections::BTreeMap<String, toml::Spanned<toml::Value>>>;
+        #[derive(Deserialize)]
+        struct Sections {
+            redundancy: Option<Section>,
+            rack_tuning: Option<Section>,
+            guard: Option<Section>,
+        }
+
+        let text = content.trim_start_matches('\u{feff}');
+        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let sections: Sections = toml::from_str(text).map_err(ConfigError::Parse)?;
+        let mut expected = Self::from_toml(text)?;
+        expected.enable_retransmits();
+        expected.validate()?;
+        let invalid = || {
+            ConfigError::Invalid(
+                "cannot update the retransmission settings without changing other configuration",
+            )
+        };
+        let values = toml::Value::try_from(&expected).map_err(|_| invalid())?;
+        let mut edits = Vec::new();
+        let mut append = String::new();
+        for (name, section, keys) in [
+            (
+                "redundancy",
+                sections.redundancy,
+                &["enabled", "first_kib", "delay_ms", "retransmits"][..],
+            ),
+            ("rack_tuning", sections.rack_tuning, &["tcp_recovery"][..]),
+            ("guard", sections.guard, &["flow_limit"][..]),
+        ] {
+            let mut missing = Vec::new();
+            for key in keys {
+                let value = values[name][*key].to_string();
+                if let Some(old) = section.as_ref().and_then(|s| s.get_ref().get(*key)) {
+                    edits.push((old.span(), value));
+                } else {
+                    missing.push(format!("{key} = {value}"));
+                }
+            }
+            if missing.is_empty() {
+                continue;
+            }
+            if let Some(s) = section {
+                let start = s.span().start;
+                match text.as_bytes().get(start) {
+                    Some(b'[') => {
+                        let pos = text[start..]
+                            .find(['\r', '\n'])
+                            .map_or(text.len(), |n| start + n);
+                        edits.push((pos..pos, format!("{newline}{}", missing.join(newline))));
+                    }
+                    Some(b'{') => {
+                        let sep = if s.get_ref().is_empty() { "" } else { ", " };
+                        edits.push((start + 1..start + 1, format!("{}{sep}", missing.join(", "))));
+                    }
+                    _ => return Err(invalid()),
+                }
+            } else {
+                append.push_str(&format!(
+                    "{newline}[{name}]{newline}{}{newline}",
+                    missing.join(newline)
+                ));
+            }
+        }
+        let mut edited = text.to_owned();
+        edits.sort_by_key(|(range, _)| range.start);
+        for (range, value) in edits.into_iter().rev() {
+            edited.replace_range(range, &value);
+        }
+        edited.push_str(&append);
+        let actual = Self::from_toml(&edited)?;
+        if toml::Value::try_from(actual).map_err(|_| invalid())? != values {
+            return Err(invalid());
+        }
+        edited.insert_str(0, &content[..content.len() - text.len()]);
+        Ok(edited)
+    }
+
     /// Edit just the top-level switch, including in files with quoted keys.
     /// The live configuration may contain temporary changes, so never use
     /// its serialization to replace the operator's file.
@@ -968,6 +1084,11 @@ impl SkylineConfig {
                 self.guard.interval_s,
             ));
         }
+        if let Some(limit) = self.guard.flow_limit {
+            if limit == 0 || !self.guard.qdisc || self.runtime.tc_interface.is_none() {
+                return Err(ConfigError::Invalid("guard.flow_limit must be positive and requires guard.qdisc and runtime.tc_interface"));
+            }
+        }
         let wmem = self.guard.tcp_wmem_max;
         if wmem != 0 && !(MIN_TCP_WMEM_MAX..=MAX_TCP_WMEM_MAX).contains(&wmem) {
             return Err(ConfigError::Range(
@@ -1093,6 +1214,7 @@ fn unknown_keys(
 /// tell it is a key of the configuration at all. The values are never used.
 fn with_every_key(config: &SkylineConfig) -> SkylineConfig {
     let mut full = config.clone();
+    full.guard.flow_limit.get_or_insert(0);
     let tuning = &mut full.rack_tuning;
     tuning.tcp_recovery.get_or_insert(0);
     tuning.tcp_reordering.get_or_insert(0);
@@ -1254,7 +1376,7 @@ pub struct RetransmitDscpStats {
 /// Mirrors `struct skyline_redundancy_config` (`bpf/include/skyline_abi.h`).
 /// Independent of `KernelConfig`/`ABI_VERSION`, same as the retransmit-DSCP
 /// slot -- see `RedundancyConfig`.
-pub const SKYLINE_REDUNDANCY_ABI_VERSION: u32 = 1;
+pub const SKYLINE_REDUNDANCY_ABI_VERSION: u32 = 2;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -1263,6 +1385,7 @@ pub struct KernelRedundancyConfig {
     pub enabled: u32,
     pub bytes: u32,
     pub delay_us: u32,
+    pub retransmits: u32,
 }
 
 /// Mirrors `struct skyline_redundancy_stats` (`bpf/include/skyline_abi.h`),
@@ -1279,6 +1402,10 @@ pub struct RedundancyStats {
     pub handshakes: u64,
     pub clone_failed: u64,
     pub abi_mismatch: u64,
+    /// Subset of `packets`: retransmissions past the first `first_kib` KiB.
+    /// Missing in the reply of a daemon older than the field.
+    #[serde(default)]
+    pub retransmits: u64,
 }
 
 #[repr(C)]
@@ -1465,6 +1592,8 @@ pub struct RedundancyStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuardStatus {
+    /// Configured fq flow_limit, if managed.
+    pub flow_limit: Option<u32>,
     /// True between a successful `Enable` and the next `Drain`. Starts false
     /// at daemon start even when a killed previous instance left skyline_cc
     /// registered: only an `Enable` in this process arms it.
@@ -1513,6 +1642,8 @@ pub struct GuardStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuardLive {
+    /// Common limit across all managed fq queues, if known and uniform.
+    pub flow_limit: Option<u32>,
     pub tcp_congestion_control: String,
     pub default_qdisc: String,
     /// `net.ipv4.tcp_wmem` as it reads ("4096 16384 67108864"); `None` when
@@ -1720,6 +1851,7 @@ pub const FLOW_ROWS_MAX: usize = 50;
 #[serde(tag = "command", rename_all = "kebab-case")]
 pub enum Request {
     Validate,
+    EnableRetransmits,
     /// Persist this setting alone and publish it to a running attachment.
     SetMode {
         #[serde(alias = "fixed_120_mbps")]
@@ -1915,6 +2047,64 @@ mod tests {
     ];
 
     #[test]
+    fn retransmission_profile_preserves_unrelated_tuning_and_comments() {
+        for path in SHIPPED_CONFIGS {
+            let original = fs::read_to_string(path).unwrap();
+            let edited = SkylineConfig::with_retransmits(&original).unwrap();
+            let crlf = SkylineConfig::with_retransmits(&original.replace('\n', "\r\n")).unwrap();
+            assert_eq!(crlf, edited.replace('\n', "\r\n"));
+            let cfg = SkylineConfig::from_toml(&edited).unwrap();
+            assert_eq!(cfg.guard.flow_limit, Some(200));
+            assert_eq!(cfg.rack_tuning.tcp_recovery, Some(3));
+            assert_eq!(
+                cfg.redundancy,
+                RedundancyConfig {
+                    retransmits: true,
+                    ..Default::default()
+                }
+            );
+            assert_eq!(edited, SkylineConfig::with_retransmits(&edited).unwrap());
+            let custom = edited
+                .replace("flow_limit = 200", "flow_limit = 100 # keep me")
+                .replace(
+                    "tcp_recovery = 3\n",
+                    "tcp_recovery = 1\ntcp_reordering = 7\n",
+                )
+                .replace("first_kib = 64", "first_kib = 32")
+                .replace("delay_ms = 10 ", "delay_ms = 5 ");
+            let saved = SkylineConfig::with_retransmits(&custom).unwrap();
+            assert!(saved.contains("flow_limit = 200 # keep me"));
+            let cfg = SkylineConfig::from_toml(&saved).unwrap();
+            assert_eq!(cfg.rack_tuning.tcp_reordering, Some(7));
+            assert_eq!(cfg.redundancy.first_kib, 64);
+            assert_eq!(cfg.redundancy.delay_ms, 10);
+        }
+    }
+
+    #[test]
+    fn retransmission_profile_adds_missing_tables_and_handles_inline_values() {
+        let mut file: toml::Table =
+            toml::from_str(&fs::read_to_string(SHIPPED_CONFIGS[0]).unwrap()).unwrap();
+        for name in ["guard", "rack_tuning", "redundancy"] {
+            file.remove(name);
+        }
+        let base = toml::to_string(&file).unwrap();
+        for prefix in [
+            "",
+            "guard = { interval_s = 9 }\nredundancy = { enabled = false }\n",
+        ] {
+            let text = format!("{prefix}{base}").replace('\n', "\r\n");
+            let saved = SkylineConfig::with_retransmits(&text).unwrap();
+            assert!(!saved.replace("\r\n", "").contains('\n'));
+            let mut config = SkylineConfig::from_toml(&saved).unwrap();
+            config.validate().unwrap();
+            assert_eq!(config.guard.flow_limit, Some(200));
+            config.guard.flow_limit = Some(0);
+            assert!(config.validate().is_err());
+        }
+    }
+
+    #[test]
     fn guard_defaults_apply_when_config_predates_the_table() {
         // Same situation as events_max_mib: an installed
         // /etc/skyline-speeder/speeder.toml from 0.2.0 has no [guard] and is
@@ -1940,6 +2130,7 @@ mod tests {
             GuardConfig {
                 interval_s: DEFAULT_GUARD_INTERVAL_S,
                 qdisc: true,
+                flow_limit: None,
                 tcp_wmem_max: DEFAULT_TCP_WMEM_MAX,
             }
         );
@@ -2540,10 +2731,20 @@ mod tests {
         assert_eq!(live.enabled, 1);
         assert_eq!(live.bytes, 64 * 1024);
         assert_eq!(live.delay_us, 10_000);
+        assert_eq!(live.retransmits, 0);
+        let copying = RedundancyConfig {
+            retransmits: true,
+            ..config
+        };
+        assert_eq!(copying.kernel_config(true).retransmits, 1);
+        assert!(copying.rack_undoes_copies(Some(1)));
+        assert!(!copying.rack_undoes_copies(Some(3)));
+        assert!(!copying.rack_undoes_copies(None));
+        assert!(!config.rack_undoes_copies(Some(1)));
         assert_eq!(config.kernel_config(false).enabled, 0);
         assert_eq!(RedundancyConfig::disabled().kernel_config(true).enabled, 0);
-        assert_eq!(std::mem::size_of::<KernelRedundancyConfig>(), 16);
-        assert_eq!(std::mem::size_of::<RedundancyStats>(), 40);
+        assert_eq!(std::mem::size_of::<KernelRedundancyConfig>(), 20);
+        assert_eq!(std::mem::size_of::<RedundancyStats>(), 48);
     }
 
     #[test]
@@ -2738,7 +2939,7 @@ mod tests {
     #[test]
     fn every_way_of_writing_a_known_key_is_accepted() {
         let block = "[redundancy]\nenabled = true\nfirst_kib = 64   # 1..=1024\n\
-                     delay_ms = 10    # 0..=100\n";
+                     delay_ms = 10    # 0..=100\nretransmits = false\n";
         let shipped = shipped_text();
         assert!(shipped.contains(block));
         let text = shipped.replacen(block, "", 1).replacen(

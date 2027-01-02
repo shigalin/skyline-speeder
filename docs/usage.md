@@ -48,7 +48,7 @@ The default state after a one-line install:
 | The four acceleration modules | **All on** | See the next section |
 | Dynamic RTO adjustment | **Off** | Turn it on by hand; see section 5 |
 | DSCP marking of retransmitted packets | **Off, and the value is 0** | ⚠️ See section 6; **you must ask your network administrator before turning it on** |
-| First-flight redundancy | **On**: the handshake packets and the first 64 KiB of each connection are sent twice, the second copy 10 ms later | On a lossy line, short requests (web pages, APIs) do not sit waiting for loss recovery; the cost is about 64 KiB extra per connection, more when lost packets are retransmitted. To turn it off: `sudo ssctl set-redundancy --disable`; to go back to the config file's value: `sudo ssctl reset-redundancy`; to keep it off across restarts, write `[redundancy]` `enabled = false` in the config file |
+| First-flight redundancy | **On**: the handshake packets and the first 64 KiB of each connection are sent twice, the second copy 10 ms later | On a lossy line, short requests (web pages, APIs) do not sit waiting for loss recovery; the cost is about 64 KiB extra per connection, more when lost packets are retransmitted. To turn it off: `sudo ssctl set-redundancy --disable`; to go back to the config file's value: `sudo ssctl reset-redundancy`; to keep it off across restarts, write `[redundancy]` `enabled = false` in the config file. For large downloads on a line that loses packets at random, `--retransmits` also sends every retransmission twice; it is off by default and needs `tcp_recovery = 3`, see [01-features.md](01-features.md#first-flight-redundancy) |
 | Fallback algorithm after detaching (`fallback_cc`) | The machine's default algorithm at boot (picked automatically at install, and again at every upgrade or reinstall unless you changed it yourself; usually `bbr`, `cubic` when none can be picked) | New connections use it after `drain` detaches |
 | Congestion control and qdisc guard | **On**, checking every 5 seconds | If another script switches things back to bbr / cake, they are switched back automatically; see section 7 |
 | Error reports | **Asked, never assumed** | When the install (the one-line install's download included), an upgrade or the daemon fails, you are asked whether to send an error report; nothing is sent unless you answer `y` (`v` shows it first). `SKYLINE_FEEDBACK=no` never asks; details in DEPLOY.md section 13.6 |
@@ -70,6 +70,48 @@ sudo ssctl status
 
 ---
 
+### Persistent retransmission copies
+
+On a host already running Skyline with its TC hook and fq guard active, run
+
+```bash
+sudo ssctl enable-retransmits
+sudo ssctl status
+sudo ssctl flows
+```
+
+This applies and saves the following values in the daemon's configuration file.
+Other settings, including the send mode, stay as they were.
+
+```toml
+[redundancy]
+enabled = true
+first_kib = 64
+delay_ms = 10
+retransmits = true
+
+[rack_tuning]
+tcp_recovery = 3
+
+[guard]
+flow_limit = 200
+```
+
+The duplicate traffic can increase egress costs. On devices with kernel-created
+queues, applying the limit for the first time can briefly interrupt transmission. The RACK setting affects all
+TCP connections in the network namespace. The guard applies the per-flow packet
+limit to managed fq queues on enable and checks it while armed. Check the live
+values in `ssctl status` and the copy counters in `ssctl flows`. If the command
+fails, check TC availability, the configured interface and the root qdisc.
+
+`ssctl set-redundancy` still changes only the live copy policy. A bare call
+restores the built-in first-flight policy temporarily. `ssctl reset-redundancy`
+reloads the saved copy policy, including retransmission copies after this command.
+To undo the persistent profile, restore the previous settings in the file and
+restart the daemon and enable service. If the original file omitted
+`tcp_recovery` or `flow_limit`, removing those keys releases ownership but
+does not undo kernel writes. Restore the previous live values separately.
+
 ### Optional fixed 100 Mbps per connection
 
 On an installed host with a matching `ssctl` and daemon that support `mode`,
@@ -82,7 +124,7 @@ sudo ssctl status                           # check the selected mode
 sudo ssctl flows                            # inspect the target and caps
 ```
 
-Only the mode is saved. Live tuning and values saved in the file stay separate.
+`ssctl mode` saves only the send mode. Live tuning and values saved in the file stay separate.
 Existing connections switch at their next round boundary. The command neither
 attaches a detached daemon nor enables missing modules. To check the selection
 even while detached, inspect `status.fixed_100_mbps` in `ssctl status --json`.
@@ -108,7 +150,10 @@ cause retransmissions or stalls on shared or lower-capacity paths.
 
 In `[loss_classifier]`, set `fixed_loss_inflation_max_ratio` for fixed mode
 and `loss_inflation_max_ratio` for adaptive mode. Both templates
-set the fixed ceiling to 0.0 and the adaptive ceiling to 0.10.
+set the fixed ceiling to 0.0 and the adaptive baseline to 0.10.
+With M2, M3 and M4 enabled and `bw_window_rtts > 3`, adaptive CRUISE can temporarily
+raise a lower positive baseline to 0.45 (1.818× compensation) on short queues.
+A guardrail trip ends the trial. Zero disables all compensation for that mode.
 Omitting either key in a file disables compensation for that path.
 `ssctl set-module-config --loss-inflation-max-ratio` changes the active path.
 `ssctl flows` shows that path's value. Switching modes restores the other
@@ -192,7 +237,7 @@ sudo ssctl reset-module-config
 | `--cruise-inflight-gain` | **The most it may send beyond the theoretical value in the steady phase** | Holds up better under heavy loss | Cannot get data out under heavy loss | `3.0` |
 | `--cruise-pacing-gain` | **Baseline CRUISE pacing rate as a multiple of estimated bandwidth** | More aggressive, may build a queue | More conservative, lower throughput | `1.10` |
 | `--guardrail-gain` | **Baseline gain for queue or ECN protection** | Smaller reduction | Larger reduction for values above zero. Both 0 and 1 are neutral | `0.8` |
-| `--loss-inflation-max-ratio` | **The highest loss rate it compensates for** (up to 11.1% more at 0.10, 25% more at 0.20). With adaptive cwnd in CRUISE the boost tapers while delivery holds up | More compensation on random-loss links; on a congested bottleneck, the more it loses the more it sends | Less compensation; less likely to overload the link by itself | Adaptive `0.10`, fixed `0.0` |
+| `--loss-inflation-max-ratio` | **Fixed ceiling or adaptive baseline** (11.1% more at 0.10, 25% more at 0.20). Adaptive CRUISE can temporarily raise a lower positive setting to 0.45 and tapers the boost as delivery recovers | More compensation on random-loss links; on a congested bottleneck, the more it loses the more it sends | Less baseline compensation. Set to zero to disable trials too | Adaptive `0.10`, fixed `0.0` |
 | `--max-queue-delay-ms` | **How many milliseconds of queueing delay count as congestion** | Slows down later; higher latency | Slows down sooner; lower latency | `70` |
 | `--startup-gain` | **How hard a new connection ramps up at the start** | Faster ramp-up; may overshoot | Slower ramp-up, steadier | `3.0` |
 | `--initial-cwnd-packets` | **How many packets to send right from the start** (without probing slowly) | Faster small-file transfers | More conservative | `100` |
@@ -352,7 +397,7 @@ sudo systemctl restart skyline-speederd.service    # the attach unit restarts al
 | Parameter | Allowed range | Notes |
 |---|---|---|
 | `--bw-window-rtts` | **1 – 20** | Default 12. The guardrail can cut stale peaks early or hold the estimate if the previous clamp limited delivery. At 1, any drop in measured delivery below the previous estimate restores full loss compensation in CRUISE |
-| `--loss-inflation-max-ratio` | **0 – 0.5** | Defaults to 0.10 in adaptive mode and 0.0 in fixed mode. 0.5 is the cap hard-coded on the BPF side (500‰) |
+| `--loss-inflation-max-ratio` | **0 – 0.5** | Adaptive baseline 0.10, fixed ceiling 0.0. Adaptive trials can raise a lower positive baseline to 0.45. The absolute limit is 0.5 (500‰) |
 | `--guardrail-gain` | 0 – 1.0 | The daemon rounds gains to thousandths. Rounded gains of 0.000 and 1.000 cancel the boost. Intermediate values keep the guarded pacing gain at or below 0.999 before the pacing floor and caps. Persistent queueing with falling delivery can also limit the window |
 | `--startup-growth-ratio` | 0 – 1.0 | |
 | `--startup-gain` / `--cruise-*-gain` | **1.0 – 1000** | The larger it is, the more easily a queue builds. The cap was added in 0.5.2: beyond it, the kernel side's 32-bit multiplication of the gain by the loss compensation wraps around to a very small value |

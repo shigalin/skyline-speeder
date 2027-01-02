@@ -99,10 +99,9 @@ The fields fall into six categories:
 
 The underlying estimators include `min_rtt_us` (the lowest RTT seen; once
 it has gone `min_rtt_window_s` without being refreshed, a larger new value may be accepted, so it does not cling to an
-old value after the path changes), `bw_bps` (the peak delivery rate over the most recent `bw_window_rtts` rounds in
-which a sample entered the filter, using only samples not limited by the application; besides the kernel marking
-"application-limited" when the application writes, `skyline_cc` also adds the mark on every ACK, see "Bandwidth
-estimate" in section 6), and `next_round_delivered` (the delivery count at the start of this round).
+old value after the path changes), `bw_bps` (the peak over the last `bw_window_rtts` measured rounds, the current
+round and any retained application-limited raise, subject to the guardrail in section 6), and
+`next_round_delivered` (the delivery count at the start of this round).
 Fixed-rate mode skips bandwidth estimation but continues to track RTT and round boundaries.
 The first timed ACK whose packet was sent with a delivery count at or above that mark starts the next round.
 With continuous data this takes roughly one RTT. The bandwidth filter, loss estimate, STARTUP plateau check,
@@ -310,10 +309,17 @@ stateDiagram-v2
   check. Sufficient growth clears the accumulated count before any new trip is counted. Consecutive trips, a fresh
   ECN CE mark or queueing delay above twice the threshold end STARTUP immediately. The normal growth check
   counts only rounds in which a sample entered the bandwidth filter. In a round that is application-limited
-  throughout, the bandwidth estimate stays as it was, and that does not
+  throughout, the estimate can rise, but the round does not
   count as "no growth" (since 0.5.1; before that it did count, and a few small responses on a long-lived connection
   could send the flow into CRUISE carrying the low estimate measured from its first burst, see "Bandwidth estimate"
-  below). After exiting it goes straight into CRUISE without actively draining the queue (draining the queue is a
+  below). From ABI 10 on, with M4 enabled, each ACK also latches whether unsent data in the socket was held back by
+  `snd_wnd` while `snd_cwnd` still had room (a zero or sub-`min_cwnd_packets` receive window, less than one MSS of
+  remaining send window, or at least three quarters of `snd_wnd` in use with at least half of unacked data or
+  `snd_wnd` selectively acknowledged). Latching across the round preserves that fact even when the cumulative ACK that
+  closes a head-of-line hole clears `sacked_out` before `cong_control` runs. Unless the guardrail or CE fires, such
+  a receive-window-constrained round can defer low-growth plateau counting for up to `startup_plateau_rtts` rounds in
+  STARTUP (reset once `bw_bps` grows by at least `startup_growth_ratio`), bounding high-gain STARTUP on policed paths
+  while riding out multi-RTT SACK holes. After exiting it goes straight into CRUISE without actively draining the queue (draining the queue is a
   queue-hygiene/fairness behaviour, which runs against the "no fairness goal" orientation).
 - **CRUISE**: cwnd target gain `cruise_inflight_gain`, pacing gain `cruise_pacing_gain`, both of which must be ≥1.0.
   There is no periodic pacing boost. A pacing gain above 1.0 lets the bandwidth estimate grow as new samples
@@ -420,8 +426,9 @@ a smaller window without lowering the bandwidth estimate or changing the pacing 
 2. The trial ceiling depends on how much delay is present. Above twice the threshold, M2 uses the higher of
    the two peaks multiplied by `base RTT + 1.8 × queue threshold`. At lower delays M2 requires the previous
    clamp to explain the low delivery (see below). It tests only when the last sample supporting at least half
-   the previous estimate leaves the window and the new window, including the boundary sample, falls below
-   that level. This avoids repeating the trial on a path with a longer RTT. It uses the window's peak multiplied by
+   the previous estimate leaves the window. That sample can be a measured peak or an application-limited
+   raise retired by a measured round. The new window, including any replacement peak on the boundary ACK,
+   must fall below that level. This avoids repeating the trial on a path with a longer RTT. It uses the window's peak multiplied by
    `base RTT + 1.15 × queue threshold` and skips the trial if it would cut cwnd by more than 12.5%. This limits
    the cost when the path itself has become longer. Both budgets are converted to packets. M2 tries only a
    positive ceiling below the current cwnd and keeps it fixed for three measured rounds. The configured
@@ -495,15 +502,28 @@ Switching modules resets the slots.
 
 **Bandwidth estimate**: each measured round adds its peak delivery rate to a 20-slot filter. The estimate takes
 the maximum over the most recent `bw_window_rtts` slots (12 by default) and any higher sample in the current
-round. Application-limited samples are excluded. The guardrail handles changes in delivery as follows.
+round. Application-limited samples cannot seed an empty filter (preserving the zero-estimate slow-start path for
+single-flight short responses), age older peaks out, or count toward STARTUP plateaus; from ABI 10 on, once an
+estimate exists, a non-retransmission application-limited sample that beats `bw_bps` raises `bw_bps`, as in the
+kernel's `bbr_update_bw()`, so chunked proxy writers do not freeze at an early sample. The raise is kept apart from
+the filter's slots (`app_bw_bps`). It counts for `bw_window_rtts` rounds, and application-limited rounds count towards
+them. The first measured round after that drops it. Clearing a clamp without a measurement removes the protected
+floor but retains the application-limited raise. An RTT rebase can still discard an old peak as described below. When a
+round latched as receive-window-limited (including at most one pipe-refill round after a hole closes) without queueing
+or CE delivers less than half of `max(BDP, min_cwnd)` at a peak below `bw_bps`, ABI 10 also holds filter aging for up
+to `bw_window_rtts` consecutive rounds (and within STARTUP's hold budget) so head-of-line SACK holes or transient
+zero-window stalls do not evict real peaks. The refill round uses the old budget. When the stall latch clears,
+the next stall gets a fresh budget even if the writer sent only application-limited bursts in between.
+An accepted higher peak also resets this counter. Neither action resets STARTUP's separate plateau deferral
+budget without the required bandwidth growth. The guardrail handles changes in delivery as follows.
 
 - If the round just completed was clamped, `skyline_clamp_limited()` compares its peak with the lower of
   `previous estimate × guardrail_gain` and `cwnd × MSS × 8 / smoothed RTT in seconds`. At or above 75% of that
   limit, the sender's own clamp can explain the rate. The real sample still enters the filter, but the previous
   estimate acts as a floor only if the next round is also clamped. A higher sample can still raise it.
-  When the clamp ends, the filter uses its measured maximum and any higher sample on the boundary ACK.
-  This also applies when no measurement entered the filter that round. A dip just below the delay threshold
-  cannot combine an expired peak with the full mode gain.
+  When the clamp ends, the filter removes that floor before evaluating the boundary ACK, even if the
+  completed round had no measurement. A valid application-limited sample can therefore raise the
+  remaining estimate without exceeding the old floor. It still cannot seed an empty filter.
   The estimate also has this protection throughout the window trial, its recovery checks and the first round
   after the extra ceiling is lifted while the guardrail remains active. After an unsuccessful trial, the
   smoothed RTT can fall faster than the rate sample catches up. While delay is still severe, delivering at
@@ -514,6 +534,10 @@ round. Application-limited samples are excluded. The guardrail handles changes i
   peak clipping, including while it waits for consistent measurements. This avoids cutting both the estimate
   and the window in response to the same transient slowdown. The samples still age normally outside the
   protected rounds.
+- A round the receive window held back (from ABI 10 on), including the one refill round after the stall, skips early
+  peak clipping too. Behind a head-of-line hole only a trickle gets through, and the SACKs can raise the smoothed RTT
+  past the threshold for about one round trip without a standing queue. The guardrail still limits pacing and cwnd, and
+  the old peak still ages out of the filter.
 - On other guardrail hits without estimate protection, `skyline_drop_stale_peak()` takes the best of the last three completed
   measured rounds and the new round's first eligible sample on the boundary ACK. If that best is below 75% of
   `guardrail_gain × estimate`, it limits older slots and the estimate to 1.25 times that best. This lets a real
@@ -530,7 +554,7 @@ connection the window has no better sample, so the max filter takes it as is (as
 held only such samples for `bw_window_rtts` consecutive rounds), and M4 multiplies it by the gain and paces at that --
 two packets let out every second or two, and each round can measure only what that pace lets out, so the estimate
 cannot recover by itself and a response of a few tens of KB drags on for over ten seconds. With such samples dropped,
-the filter either stays empty (M2 runs slow start, M4 keeps the rate subject to the handoff limits
+the filter either stays empty (M2 runs slow start and M4 paces the window subject to the handoff limits
 in section 11) or keeps the last real estimate.
 ACK-driven samples in the Recovery/Loss states are accepted as usual; like other samples, they cover only about one
 RTT.
@@ -564,19 +588,36 @@ date. The case where there is no new data to send at the end of a response is ha
 of the previous paragraph.
 
 **STARTUP's plateau counts only rounds that measured bandwidth**: a round that is application-limited throughout puts
-no sample into the filter, and `bw_bps` stays as it was; before 0.5.1 such a round also counted as "growth below
+no sample into the measured slots. Before 0.5.1 such a round also counted as "growth below
 `startup_growth_ratio`". A long-lived connection carrying small responses with idle time in between (keep-alive,
 HTTP/2, a proxy's multiplexed tunnel) has one or two such rounds per response, so a few small responses were enough
 to fill `startup_plateau_rtts`, and the flow entered CRUISE with the estimate measured from its first burst -- that
 burst was often still limited by the client's receive window, so the initial estimate was low. CRUISE paces
 at `cruise_pacing_gain` times that estimate (1.10 by default) before loss compensation and the guardrail.
-A burst shorter than one RTT can be application-limited throughout and cannot refresh the estimate.
-These rounds no longer advance or reset the growth check. The guardrail still applies the separate
-exit rules above. The kernel's BBR also skips application-limited rounds in its growth check
+A burst shorter than one RTT can be application-limited throughout and cannot seed an empty estimate.
+These rounds do not count towards the plateau. From ABI 10 on, an application-limited sample that raises the estimate
+by at least `startup_growth_ratio` in a round does reset the count. With `bw_window_rtts = 1`, a round can contain
+both a measured sample and a higher application-limited sample. The latter still counts for that round's growth
+check even when it expires at the boundary. It stays out of the measured slots. Pacing, cwnd and the CRUISE
+reference use the post-expiry estimate. A raise already counted at the opening boundary cannot count again.
+When the threshold rounds to zero permille, an unchanged estimate resets the plateau and deferral counts
+only in a measured round. Without a measurement,
+including when a receive-window stall holds the sample out of the filter, a reset requires an actual increase.
+The guardrail still applies the separate exit rules above. The kernel's BBR also skips application-limited rounds in its growth check
 (`bbr_check_full_bw_reached()`).
 
 **Aggressive initial window**: `initial_cwnd_packets` can override the kernel's own initial window (the standard IW10
 needs several RTTs to grow to a large cwnd at high RTT); `0` means no override.
+
+**Pacing before the first estimate** (from ABI 10 on, M2 and M4 on, outside fixed mode): `skyline_cold_pacing()` paces
+at `cwnd × MSS × gain / smoothed RTT` from `skyline_init()` and again on every ACK until a bandwidth sample
+lands. STARTUP uses `startup_gain` and CRUISE uses `cruise_pacing_gain`. A guardrail trip overrides either with
+`guardrail_gain` before applying the pacing floor and caps. Before that, the socket kept the rate it had: a low one left by the
+handshake or by an earlier congestion control spread the initial window over several round trips, and without one the
+window went out at line rate into whatever buffer the path has. Without a clamp or binding caps, the default STARTUP gain of 3.0 gives a
+send time of one third of a round trip for the initial window. The rate follows slow start
+and does not hold it back. Without an RTT sample only the caps apply. After a live configuration change the bound on
+the carried rate (`handoff_bw_bps`) applies instead. With M2 off the socket's rate stays as it was.
 
 **With M2 off**: the framework layer's CUBIC-parity path (section 4) is used: PRR in CWR and Recovery, growth in the
 other states (Loss included).
@@ -590,11 +631,14 @@ loss rate `p`, sustaining a delivery rate `B` actually requires sustaining about
 every place that derives a cwnd target or pacing rate from `bw_bps` naturally underestimates by a factor of `(1-p)`.
 
 **Loss-rate signal**: each round measures the increase in `tp->lost` divided by the combined increases in
-`tp->lost` and `tp->delivered`. The EMA (alpha=1/8, about 8 RTT) keeps this fraction in parts per million
+`tp->lost` and `tp->delivered`. From ABI 10 on, the round waits until that combined delta reaches at least one
+minimum window (`min_cwnd_packets` with M2 on, 4 packets with M2 off) before folding the sample in and advancing its
+`tp->lost`/`tp->delivered` snapshots, so a handful of retransmissions trickling through a pinned receive window do
+not spike `loss_rate_ppm` from the preceding flight's RACK marks. The EMA (alpha=1/8, about 8 RTT) keeps this fraction in parts per million
 in `flow->loss_rate_ppm`, even with M3 off. M3 rounds to the nearest permille only when computing the
 compensation factor. This lets steady losses below 8‰ accumulate from zero.
 
-**Compensation factor**:
+**Regular compensation factor before a trial**
 
 ```
 p = min(round(loss_rate_ppm / 1000), active loss ceiling in permille, 500‰ cap)
@@ -611,7 +655,45 @@ With `bw_window_rtts = 1`, **any** drop below the opening estimate resets the co
 already equal the lower sample, and there is no older peak to prevent several small declines from adding up.
 Withdrawal applies to the adaptive window and unguarded pacing. Unmeasured rounds leave the count alone. STARTUP and flows with M2 off use zero steps.
 
-The adaptive ceiling is `loss_inflation_max_ratio`. Fixed mode uses
+**Loss above the baseline (ABI 10)**. Without a trial, the default CRUISE gain and regular compensation
+allow at most `1.10 / 0.90 = 1.22` times the estimate during
+recovery, so above about 18% random loss each window delivers less than the last and `bw_bps` decays. Raising the
+ceiling outright is wrong at a policer, where the excess is dropped without a queue and the compensation raises the
+loss it is computed from. A policer also delivers all of the estimate once its burst has left the filter, so a short
+queue and high recent delivery do not rule one out. `skyline_trial_loss_boost()` therefore tries the extra
+compensation and keeps it only if it buys delivery:
+
+- It starts fully withdrawn. Each measured CRUISE round is compared with its own opening estimate. Three consecutive
+  rounds below 90% start a trial if the estimate has not risen. A faster boundary ACK starts the next round and
+  cannot retroactively turn earlier peaks into misses. The trial covers only the loss above the configured
+  baseline, up to 0.45. Its maximum addition is the difference between the factors at the trial and regular
+  ceilings, both computed before withdrawal and limited by measured loss. This leaves the regular withdrawal
+  intact. A zero baseline or one of at least 0.45 disables trials.
+- Random loss between about 18% and 27% never falls that far below the estimate. Each window only ends a few percent
+  under the one before, and the steps add up. So a trial also starts once the estimate is more than 5% below
+  `boost_ref_bps`. The reference starts at the estimate on entry to CRUISE, before the first measurement can
+  evict the opening peak. A clamp that cleared during STARTUP cannot set this reference. In CRUISE the
+  reference tracks the highest round-boundary estimate since entry, the last failed trial or the last
+  clamp release, whichever came last. Comparing single rounds with 95%
+  would do the same for random loss, but would also take the ordinary variation of a policer's rate for loss.
+- A trial gets six eligible rounds. If measured loss rounded to whole permille does not exceed the baseline,
+  there is no extra compensation and the trial spends no rounds. If delivery stays low after six attempts,
+  the next eligible measurement ends the trial even if loss has dipped below the baseline.
+  The boost is withdrawn and `boost_ref_bps` resets once to the estimate at failure. Later declines, including
+  a peak aging out of the filter, cannot lower this reference. Until a guardrail reset, a new six-round trial
+  requires an eligible measured round with the estimate back to at least 95% of the post-failure high and
+  fewer than three consecutive low rounds.
+- Once delivery returns, the boost is withdrawn by 2 of 16 steps per round, except while the estimate grows by more than
+  5%. If that goes too far, delivery falls and a new trial starts.
+- The guardrail ends a trial even on an application-limited round. Pending CE, `TCP_CA_Loss`, RTT rebasing,
+  queue delay above half the threshold or recent measured delivery below 60% of the estimate suspend it.
+  While suspended, low measured rounds still count as evidence but no trial budget is spent and withdrawal pauses.
+  Only an eligible measured boundary can grant extra compensation for the new round. A suspended or unmeasured
+  boundary clears the previous grant. Within a granted round each ACK still checks the live conditions and may
+  suppress or resume that round's gain without spending another attempt. With `bw_window_rtts` of 3 or less
+  no trial starts.
+
+The adaptive baseline ceiling is `loss_inflation_max_ratio`. Fixed mode uses
 `fixed_loss_inflation_max_ratio` and zero withdrawal steps. With M3 off or
 the selected ceiling at zero the factor is 1.0. The 500‰ cap limits the
 multiplier to 2.0. Section 6 describes when each path applies the factor.
@@ -700,6 +782,18 @@ things:
   too, so the more loss, the more extra is sent, with no hard ceiling of "at most this much per connection". The
   experiment matrix turns it off explicitly in every case, and the data in `docs/04-performance-report.md` were all
   measured without copies.
+  **Retransmissions past `first_kib`** (`retransmits`, off by default): once the receive window is full, a bulk
+  transfer's throughput is the window divided by the time its oldest hole takes to fill, and every loss of a
+  retransmission adds at least one RTT to that. So with this on, a segment past `first_kib` is copied as well when it
+  ends at or before `snd_nxt`, i.e. was sent before (the test DSCP marking uses); new data never is. When both
+  retransmissions arrive, the receiver sends a DSACK. The sender has retransmitted that range, so the kernel counts
+  it (`tcp_dsack_seen()`; the DSACKs of first-flight copies are mostly discarded there, since they outnumber the
+  retransmissions), takes the range for reordered, and RACK widens its reordering window by `min_rtt/4` per round
+  with a DSACK, up to one SRTT. Loss is then declared later, which takes back most of what the copies gained. Only
+  `TCP_RACK_STATIC_REO_WND` (bit 0x2 of `net.ipv4.tcp_recovery`) stops the widening; no BPF hook reaches that state
+  per connection. The sysctl is global and belongs to `[rack_tuning]` (section 5), so the daemon does not write it on
+  its own, it says when the bit is missing. The same DSACKs can also make the kernel undo a window reduction
+  (`undo_cwnd`).
 
 DSCP marking and first-flight redundancy both parse from an Ethernet header at packet offset 0 (statistics do not
 parse the packet and count wherever they are), so the TC program is attached only to Ethernet devices
@@ -814,6 +908,14 @@ NIC's root qdisc (the last two can be released with `[guard] qdisc = false`). A 
   several child queues need replacing, a whole new `mq` tree is created under an unused handle (`root handle <M>: mq`)
   and grafted in at once; child queues are replaced one by one only when just one needs replacing, or when
   `default_qdisc` is not `fq` (the new `mq` would build its child queues from it).
+- **Opt-in fq limits.** The guard leaves per-flow limits alone unless
+  `guard.flow_limit` is set. An explicit fq queue accepts an in-place change.
+  A kernel-created queue with handle zero requires a replacement to set its limit.
+  For an implicit mq the guard first gives the root a handle, provided all its
+  children are implicit fq queues and the default is fq. It then sets each
+  leaf separately. This initial setup can briefly interrupt transmission.
+  Later checks skip matching limits. A failed live profile update tries to
+  restore the previous limits, even if the kernel assigned new handles.
 - **Find the NIC that actually queues.** The root of a VLAN, bond or bridge is the kernel's default `noqueue`; they do
   not queue themselves, and a one-click script's `cake` is installed on the physical NIC underneath. So when the root
   of `tc_interface` is `noqueue`, the guard follows the `lower_*` links down to the physical/virtio NICs that have a
@@ -972,7 +1074,7 @@ need adjusting, they can simply be changed.
   cwnd at the moment of the first loss event, so after the first CWR, recovery or RTO such a flow stops growing (on an
   undo the kernel restores the old ssthresh, and the cap is raised back with it). Before any loss, it stops at
   `max_cwnd_packets` (since 0.5.0, section 6), and that ceiling is 50,000 packets by default; if such a flow one day
-  writes a large amount of data at once, and M4 sets no pacing rate because there is no estimate, this window is
-  limited only by cwnd itself and goes out in bulk. Whether to change it to grow only when cwnd-limited, and whether to
+  writes a large amount of data at once, the default `startup_gain` targets a third of a round trip in STARTUP
+  unless the guardrail or a pacing cap intervenes (from ABI 10 on; before that, M4 set no pacing rate without an estimate). Whether to change it to grow only when cwnd-limited, and whether to
   keep growing past ssthresh (for example by switching to the kernel's `tcp_reno_cong_avoid()`), needs test-bed data
   to decide.

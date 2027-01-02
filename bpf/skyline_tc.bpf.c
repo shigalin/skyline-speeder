@@ -516,6 +516,7 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
     __u8 old_tos;
     __u16 old_hw;
     bool handshake;
+    bool retransmit = false;
 
     if ((void *)(eth + 1) > data_end)
         return;
@@ -550,6 +551,7 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
             return;
         if (!handshake) {
             __u32 header_len = l4_off + tcp->doff * 4;
+            __u32 seq = bpf_ntohl(tcp->seq);
 
             if (skb->len <= header_len)
                 return; /* pure ACK, bare FIN */
@@ -557,8 +559,15 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
              * 4 GiB, and an offset taken in it put the first `bytes` of
              * every 4 GiB of a connection inside the range again.
              */
-            if (tp->bytes_acked + (__u32)(bpf_ntohl(tcp->seq) - tp->snd_una) >= cfg->bytes)
-                return;
+            if (tp->bytes_acked + (__u32)(seq - tp->snd_una) >= cfg->bytes) {
+                /* snd_nxt moves only after new data has left, see
+                 * skyline_is_retransmit().
+                 */
+                if (!cfg->retransmits ||
+                    (__s32)(seq + (skb->len - header_len) - tp->snd_nxt) > 0)
+                    return;
+                retransmit = true;
+            }
         }
     }
 
@@ -573,6 +582,8 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
         stats->bytes += len;
         if (handshake)
             stats->handshakes++;
+        if (retransmit)
+            stats->retransmits++;
     }
     skb->cb[0] = 0;
     skb->cb[1] = 0;

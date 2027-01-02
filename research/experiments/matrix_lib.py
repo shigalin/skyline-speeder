@@ -74,6 +74,7 @@ class RedundancySpec:
     enabled: bool
     first_kib: int = 64
     delay_ms: int = 10
+    retransmits: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -405,6 +406,7 @@ def _parse_redundancy(item: dict[str, Any]) -> RedundancySpec:
         enabled=bool(item.get("enabled", False)),
         first_kib=int(item.get("first_kib", 64)),
         delay_ms=int(item.get("delay_ms", 10)),
+        retransmits=bool(item.get("retransmits", False)),
     )
 
 

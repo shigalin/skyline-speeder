@@ -611,6 +611,7 @@ impl TcRuntime {
             total.handshakes = total.handshakes.saturating_add(stats.handshakes);
             total.clone_failed = total.clone_failed.saturating_add(stats.clone_failed);
             total.abi_mismatch = total.abi_mismatch.saturating_add(stats.abi_mismatch);
+            total.retransmits = total.retransmits.saturating_add(stats.retransmits);
         }
         Some(total)
     }
@@ -1159,20 +1160,35 @@ fn update_config_maps(object: &mut Object, config: &SkylineConfig, seq: u32) -> 
     update_u32_map(object, "config_seq", 0, seq)
 }
 
-fn redundancy_message(config: &RedundancyConfig, accelerating: bool) -> String {
+fn redundancy_message(
+    config: &RedundancyConfig,
+    accelerating: bool,
+    tcp_recovery: Option<u32>,
+) -> String {
     if !config.enabled {
         return "first-flight redundancy off".to_owned();
     }
-    let what = format!(
-        "SYN-ACKs, SYNs and the first {} KiB of every skyline_cc connection are sent twice, \
+    let mut what = format!(
+        "SYN-ACKs, SYNs and the first {} KiB{} of every skyline_cc connection are sent twice, \
          the copy {} ms later",
-        config.first_kib, config.delay_ms
+        config.first_kib,
+        if config.retransmits {
+            " and all retransmissions"
+        } else {
+            ""
+        },
+        config.delay_ms
     );
-    if accelerating {
-        what
-    } else {
-        format!("{what} -- from the next enable (skyline_cc is not enabled now)")
+    if !accelerating {
+        what.push_str(" -- from the next enable (skyline_cc is not enabled now)");
     }
+    if config.rack_undoes_copies(tcp_recovery) {
+        what.push_str(
+            "; net.ipv4.tcp_recovery lacks bit 0x2, without which copied retransmissions gain \
+             little: set tcp_recovery = 3 in [rack_tuning] and restart skyline-speederd",
+        );
+    }
+    what
 }
 
 struct Daemon {
@@ -1645,6 +1661,7 @@ impl Daemon {
                 }
                 Ok("rack RTO tuning reset to configuration defaults".to_owned())
             }
+            Request::EnableRetransmits => self.enable_retransmits(),
             Request::SetMode { fixed_100_mbps } => self.set_mode(fixed_100_mbps),
             Request::SetModuleConfig {
                 mut config,
@@ -1717,6 +1734,7 @@ impl Daemon {
                 Ok(redundancy_message(
                     &self.config.redundancy,
                     self.accelerating,
+                    read_rack_tuning().tcp_recovery,
                 ))
             }
             Request::ResetRedundancy => {
@@ -1724,7 +1742,11 @@ impl Daemon {
                 self.apply_redundancy()?;
                 Ok(format!(
                     "first-flight redundancy reset to configuration defaults: {}",
-                    redundancy_message(&self.config.redundancy, self.accelerating)
+                    redundancy_message(
+                        &self.config.redundancy,
+                        self.accelerating,
+                        read_rack_tuning().tcp_recovery
+                    )
                 ))
             }
             // Handled in `serve()`'s loop, which detects this variant before

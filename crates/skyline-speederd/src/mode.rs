@@ -12,6 +12,46 @@ use std::os::unix::fs::{fchown, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 impl Daemon {
+    pub(super) fn enable_retransmits(&mut self) -> Result<String> {
+        ensure!(
+            self.accelerating,
+            "run ssctl enable before enabling retransmissions"
+        );
+        let mut next = self.config.clone();
+        next.enable_retransmits();
+        next.validate()?;
+        let recovery = next
+            .rack_tuning
+            .tcp_recovery
+            .context("missing tcp_recovery")?;
+        let limit = next.guard.flow_limit.context("missing flow_limit")?;
+        let tc = self
+            .tc
+            .as_mut()
+            .context("TC is unavailable, check runtime.tc_interface and tc_error")?;
+        save_config(
+            &self.config_path,
+            |text| {
+                let edited = SkylineConfig::with_retransmits(text)?;
+                let saved = SkylineConfig::from_toml(&edited)?;
+                ensure!(
+                    saved.runtime.tc_interface == next.runtime.tc_interface,
+                    "runtime.tc_interface changed on disk, restart before applying the profile"
+                );
+                Ok(edited)
+            },
+            || {
+                self.guard.publish_retransmits(recovery, limit, || {
+                    tc.set_redundancy(&next.redundancy, true)
+                })
+            },
+        )?;
+        // reset-redundancy must now read the new saved baseline.
+        self.redundancy_defaults = next.redundancy;
+        self.config = next;
+        Ok(format!("Retransmission copies enabled and saved (first 64 KiB, delay 10 ms, tcp_recovery={recovery}, fq flow_limit={limit})"))
+    }
+
     pub(super) fn set_mode(&mut self, fixed: bool) -> Result<String> {
         let mut next = self.config.clone();
         let changed = next.fixed_100_mbps != fixed;
@@ -90,21 +130,36 @@ fn matches_file(path: &Path, expected: &Metadata, text: &str) -> bool {
 // Only the daemon's own --config path can be changed. Resolve a symlink
 // before staging so the operator's link survives the replacement.
 fn save_mode(config: &Path, fixed: bool, publish: impl FnOnce() -> Result<()>) -> Result<()> {
+    save_config(
+        config,
+        |original| {
+            let edited = SkylineConfig::with_send_mode(original, fixed)?;
+            let saved = SkylineConfig::from_toml(&edited)?;
+            saved.validate()?;
+            ensure!(
+                saved.fixed_100_mbps == fixed,
+                "could not set fixed_100_mbps"
+            );
+            if fixed {
+                // The file a restart will use can differ from the attached object.
+                check_fixed_object(&saved.runtime.bpf_dir)?;
+            }
+            Ok(edited)
+        },
+        publish,
+    )
+}
+
+fn save_config(
+    config: &Path,
+    edit: impl FnOnce(&str) -> Result<String>,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let path = config
         .canonicalize()
         .with_context(|| format!("resolve {}", config.display()))?;
     let (source, meta, original) = read_config(&path)?;
-    let edited = SkylineConfig::with_send_mode(&original, fixed)?;
-    let saved = SkylineConfig::from_toml(&edited)?;
-    saved.validate()?;
-    ensure!(
-        saved.fixed_100_mbps == fixed,
-        "could not set fixed_100_mbps"
-    );
-    if fixed {
-        // The file a restart will use can differ from the attached object.
-        check_fixed_object(&saved.runtime.bpf_dir)?;
-    }
+    let edited = edit(&original)?;
     if edited == original {
         return publish();
     }
@@ -140,7 +195,7 @@ fn save_mode(config: &Path, fixed: bool, publish: impl FnOnce() -> Result<()>) -
             config.canonicalize()? == path
                 && matches_file(&stage, &meta, &original)
                 && matches_file(&path, &replacement, &edited),
-            "configuration changed during mode switch, retry"
+            "configuration changed during update, retry"
         );
         directory.sync_all()?;
         publish()
